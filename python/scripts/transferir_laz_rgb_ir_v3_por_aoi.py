@@ -1,130 +1,16 @@
-r"""
-===============================================================================
-TRANSFERIR_LAZ_RGB_IR_v3  —  Transferência de tiles IGC/SP por ÁREA DE INTERESSE
-===============================================================================
-
-O que mudou em relação ao v2.0
--------------------------------
-- NÃO precisa mais exportar os shapefiles de articulação com sufixo "_selecao".
-- A ÁREA DE INTERESSE (AOI) é opcional. Se vier preenchida, o script cruza
-  (intersecta) esse arquivo — ponto, linha ou polígono, .shp / .geojson /
-  .gpkg / .kml / .kmz — com a articulação IGC já mesclada (Fehidro, Lote4 e
-  Voo22 num único GeoPackage) e descobre os tiles. Se a AOI ficar vazia,
-  não há recorte espacial: entram todos os grids que passarem nos filtros
-  de atributo abaixo.
-- Todos os caminhos e opções entram por ARGUMENTOS DE LINHA DE COMANDO
-  (não é mais preciso editar o código).
-- Opcionalmente, ao final gera (ou incrementa) um arquivo espacial de
-  COBERTURA com os grids efetivamente disponíveis/copiados.
-
-Articulação mesclada (padrão)
------------------------------
-  Bundled in this repo (preferred)::
-
-    data/articulacao_igc_sp/articulacao-igc-merged-spatialindex-sirgas2000.gpkg
-
-  Local mirror (fallback if the bundled file is missing)::
-
-    D:\\_articulacao_igc_sp\\articulacao-igc-merged-spatialindex-sirgas2000.gpkg
-
-  Campos relevantes:
-    layer       -> de qual articulação o grid veio
-                   (Articulacao_Laser_Fehidro / _Lote4 / _Voo22)
-    NOMENC_2K   -> id do tile para Fehidro
-    NOMENC_5K   -> id do tile para Lote4 e Voo22
-    NOMENC_10K  -> folha 1:10.000 (usada pelos nomes de RGB/IR)
-  CRS: SIRGAS 2000 (EPSG:4674).
-
-  Você NÃO precisa passar ``--articulacao`` se o arquivo padrão existir.
-  Só use ``--articulacao`` / ``--articulacao-layer`` se quiser outro GPKG.
-
-Filtros de atributo (além da AOI)
----------------------------------
-- ``--sp-out`` / ``--no-sp-out`` (padrão: desligado).
-  Desligado: só grids com ``sp_inside`` verdadeiro (dentro de SP).
-  Ligado: também entram grids fora de SP.
-- ``--max-water-percent 50``: só grids com ``water_percent`` < 50.
-  Omitir o argumento: ignora a coluna (qualquer percentual de água).
-  Valor ausente na linha não entra na cópia.
-- ``--delete-laz-out-of-parameters``: apaga, em ``DEST\\laz``, os ``.laz``
-  de runs anteriores cujo grid ficou de fora de ``--sp-out`` e de
-  ``--max-water-percent``. A AOI não entra nessa limpeza. Nome que não
-  casa com um grid é mantido. ``sp_inside`` ou ``water_percent`` ausente
-  também é mantido (não dá para afirmar que está fora).
-
-Launcher
---------
-O arquivo versionado é ``transferir_laz_rgb_ir_v3_por_aoi-sample.bat``.
-Copie para ``transferir_laz_rgb_ir_v3_por_aoi.bat`` (essa cópia fica de
-fora do git) e edite AOI, pastas e os três filtros.
-
-Como o id do tile vira nome de arquivo
---------------------------------------
-- LAZ : nome bate exatamente com NOMENC_2K / NOMENC_5K.
-- RGB / IR : o nome do arquivo usa a folha 1:10.000 (mais "grossa"); a busca
-  usa "cascata" (vai encurtando o id por '-') até encontrar — igual ao v2.0.
-
-Como rodar (PowerShell)
------------------------
-Use o backtick `` ` `` no final de cada linha no **PowerShell**.
-No CMD use ``^`` ou coloque tudo em uma linha só.
-
-  # Teste: AOI = polígono, fontes = D:\\laz|rgb|ir, destino = C:\\deleteme
-  # + gera cobertura do que foi transferido
-  python transferir_laz_rgb_ir_v3_por_aoi.py `
-    --aoi "C:\\Users\\Public\\Desktop\\deleteme.shp" `
-    --source-laz "D:\\laz" `
-    --source-rgb "D:\\rgb" `
-    --source-ir  "D:\\ir" `
-    --dest "C:\\deleteme" `
-    --cobertura-out "C:\\deleteme\\cobertura_baixados.gpkg"
-
-  # Mesmo comando em UMA linha (funciona no CMD e no PowerShell):
-  python transferir_laz_rgb_ir_v3_por_aoi.py --aoi "C:\\caminho\\area.shp" --source-laz "D:\\laz" --source-rgb "D:\\rgb" --source-ir "D:\\ir" --dest "C:\\deleteme" --cobertura-out "C:\\deleteme\\cobertura_baixados.gpkg"
-
-  # Sem AOI: todos os grids dentro de SP com menos de 50% de água
-  python transferir_laz_rgb_ir_v3_por_aoi.py --no-sp-out --max-water-percent 50 --dest "G:\\"
-
-  # Transferência padrão no PC de origem (D/E/F -> G), só passando a AOI
-  python transferir_laz_rgb_ir_v3_por_aoi.py --aoi "C:\\minha_area.gpkg"
-
-  # Só vistoria (não copia), desligando IR
-  python transferir_laz_rgb_ir_v3_por_aoi.py --aoi area.kml --dry-run --no-ir
-
-  # Articulação fora do padrão (opcional)
-  python transferir_laz_rgb_ir_v3_por_aoi.py `
-    --aoi "C:\\area.shp" `
-    --articulacao "D:\\_articulacao_igc_sp\\articulacao-igc-merged-spatialindex-sirgas2000.gpkg" `
-    --dest "G:\\"
-
-  # Incrementando (append) uma cobertura já existente
-  python transferir_laz_rgb_ir_v3_por_aoi.py `
-    --aoi area2.gpkg `
-    --cobertura-out G:\\cobertura_baixados.gpkg `
-    --cobertura-append
-
-Dependências
-------------
-  pip install geopandas shapely pyogrio   (mesmas do v2.0)
-===============================================================================
-"""
-
 from __future__ import annotations
 
 import argparse
+import math
 import os
-import re
 import shutil
+import sqlite3
 import tempfile
 import time
 import zipfile
 
-import geopandas as gpd
-import pandas as pd
-
-
 # =============================================================================
-# PADRÕES (sobrescreva por linha de comando)
+# PADRÕES
 # =============================================================================
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.abspath(os.path.join(_SCRIPT_DIR, "..", ".."))
@@ -149,24 +35,26 @@ DEFAULT_SRC_RGB = r"E:\RGB"
 DEFAULT_SRC_IR = r"F:\IR"
 DEFAULT_DEST = r"G:"
 
-# Colunas de id por articulação (mesma regra do v2.0)
 ID_COLUMN_BY_LAYER = {
     "Articulacao_Laser_Fehidro": "NOMENC_2K",
     "Articulacao_Laser_Lote4": "NOMENC_5K",
     "Articulacao_Laser_Voo22": "NOMENC_5K",
 }
-# Ordem de fallback caso 'layer' não esteja no mapa acima
 AUTO_ID_COLUMNS = ("NOMENC_2K", "NOMENC_5K", "NOMENC_10K")
-
-RASTER_PC_EXTS = r"(?:tif|tiff|laz|las|copc)"
+VALID_EXTS = {".tif", ".tiff", ".laz", ".las", ".copc"}
+_STATUS_RANK = {"unknown": 0, "fail": 1, "pass": 2}
 
 
 # =============================================================================
-# Utilitários de formatação
+# Utilitários
 # =============================================================================
 def formatar_tempo(segundos: float) -> str:
-    m, s = divmod(int(max(0.0, segundos)), 60)
-    h, m = divmod(m, 60)
+    segundos = int(max(0.0, segundos))
+    d, rem = divmod(segundos, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d > 0:
+        return f"{d}d {h}h {m:02d}m"
     if h > 0:
         return f"{h}h {m:02d}m {s:02d}s"
     return f"{m:02d}m {s:02d}s"
@@ -180,94 +68,8 @@ def formatar_tamanho(bytes_size: float) -> str:
     return f"{bytes_size:.2f} PB"
 
 
-# =============================================================================
-# Busca de arquivos (idêntica em espírito ao v2.0)
-# =============================================================================
-def buscar_arquivo_preciso(arquivos_origem, termo_busca: str):
-    padrao = re.compile(
-        rf"(?<![a-zA-Z0-9]){re.escape(termo_busca)}(?![a-zA-Z0-9]).*\.{RASTER_PC_EXTS}$",
-        re.IGNORECASE,
-    )
-    return [f for f in arquivos_origem if padrao.search(f)]
-
-
-def buscar_cascata(arquivos_origem, tile_original: str):
-    partes = tile_original.split("-")
-    while len(partes) > 0:
-        termo_atual = "-".join(partes)
-        encontrados = buscar_arquivo_preciso(arquivos_origem, termo_atual)
-        if encontrados:
-            return encontrados
-        partes.pop()
-    return []
-
-
-# =============================================================================
-# Leitura da AOI (aceita .shp/.geojson/.gpkg/.kml/.kmz)
-# =============================================================================
-def ler_aoi(path: str, layer: str | None = None) -> gpd.GeoDataFrame:
-    ext = os.path.splitext(path)[1].lower()
-
-    if ext == ".kmz":
-        # KMZ é um ZIP com um .kml dentro — extrai e lê o .kml
-        with zipfile.ZipFile(path) as zf:
-            kml_names = [n for n in zf.namelist() if n.lower().endswith(".kml")]
-            if not kml_names:
-                raise ValueError(f"KMZ sem .kml interno: {path}")
-            tmpdir = tempfile.mkdtemp(prefix="aoi_kmz_")
-            kml_path = zf.extract(kml_names[0], tmpdir)
-        return _read_vector(kml_path, None)
-
-    return _read_vector(path, layer)
-
-
-def _read_vector(path: str, layer: str | None) -> gpd.GeoDataFrame:
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"AOI não encontrado: {path}\n"
-            "  Confira o caminho (aspas se tiver espaço) e a extensão "
-            "(.shp precisa dos sidecars .shx/.dbf/.prj)."
-        )
-
-    ext = os.path.splitext(path)[1].lower()
-    try:
-        if layer:
-            gdf = gpd.read_file(path, layer=layer)
-        else:
-            gdf = gpd.read_file(path)
-    except Exception as first_err:
-        # KML às vezes precisa do driver explícito; não mascarar .shp/.gpkg
-        if ext in (".kml", ".kmz"):
-            try:
-                gdf = gpd.read_file(path, driver="KML")
-            except Exception as kml_err:
-                raise RuntimeError(
-                    f"Falha ao ler AOI KML/KMZ {path}: {kml_err}"
-                ) from kml_err
-        else:
-            raise RuntimeError(
-                f"Falha ao ler AOI {path}: {first_err}"
-            ) from first_err
-
-    gdf = gdf[gdf.geometry.notna()].copy()
-    if gdf.empty:
-        raise ValueError(f"AOI sem geometrias válidas: {path}")
-    return gdf
-
-
-# =============================================================================
-# Seleção de tiles por interseção
-# =============================================================================
-def id_do_grid(row) -> str | None:
-    layer = row.get("layer")
-    col = ID_COLUMN_BY_LAYER.get(layer)
-    if col and row.get(col):
-        return str(row[col]).strip()
-    for c in AUTO_ID_COLUMNS:
-        v = row.get(c)
-        if v:
-            return str(v).strip()
-    return None
+def _fmt_num(value: float) -> str:
+    return f"{value:.4f}".rstrip("0").rstrip(".")
 
 
 def _ausente(value) -> bool:
@@ -275,17 +77,22 @@ def _ausente(value) -> bool:
         return True
     if isinstance(value, (bytes, bytearray, memoryview)):
         return len(bytes(value)) == 0
+    if isinstance(value, float) and math.isnan(value):
+        return True
+    if isinstance(value, str) and value.strip() == "":
+        return True
+    return False
+
+
+def _numero(value) -> float | None:
     try:
-        return bool(pd.isna(value))
+        num = float(value)
+        return None if math.isnan(num) else num
     except (TypeError, ValueError):
-        return False
+        return None
 
 
 def sp_inside_valor(value) -> bool | None:
-    """True = dentro de SP, False = fora, None = sem valor.
-
-    O campo vem como booleano/binário (1/0, True/False ou um byte).
-    """
     if _ausente(value):
         return None
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -294,14 +101,12 @@ def sp_inside_valor(value) -> bool | None:
             return True
         if raw in (b"\x00", b"0", b"false", b"False", b"FALSE", b"f", b"F"):
             return False
-        if len(raw) == 1:
-            return raw[0] != 0
-        return None
+        return raw[0] != 0 if len(raw) == 1 else None
     if isinstance(value, bool):
-        return bool(value)
-    numero = _numero(value)
-    if numero is not None:
-        return numero != 0.0
+        return value
+    num = _numero(value)
+    if num is not None:
+        return num != 0.0
     text = str(value).strip().lower()
     if text in ("1", "true", "t", "yes", "y", "sim"):
         return True
@@ -315,63 +120,21 @@ def water_percent_valor(value) -> float | None:
         return None
     if isinstance(value, (bytes, bytearray, memoryview)):
         try:
-            value = bytes(value).decode("utf-8", errors="strict").strip()
+            value = bytes(value).decode("utf-8").strip()
         except UnicodeDecodeError:
             return None
     return _numero(value)
 
 
-def _numero(value) -> float | None:
-    if isinstance(value, bool):
-        numero = float(value)
-    elif isinstance(value, (int, float)):
-        numero = float(value)
-    else:
-        item = getattr(value, "item", None)
-        if callable(item) and not isinstance(value, (str, bytes, bytearray)):
-            try:
-                numero = float(item())
-            except (TypeError, ValueError):
-                return None
-        else:
-            try:
-                numero = float(value)
-            except (TypeError, ValueError):
-                return None
-    try:
-        if pd.isna(numero):
-            return None
-    except (TypeError, ValueError):
-        return None
-    return numero
-
-
-def _nome_coluna(gdf, nome: str) -> str | None:
-    if nome in gdf.columns:
-        return nome
-    alvo = nome.casefold()
-    for col in gdf.columns:
-        if str(col).casefold() == alvo:
-            return col
-    return None
-
-
-def _fmt_num(value: float) -> str:
-    return f"{value:.4f}".rstrip("0").rstrip(".")
-
-
 def classificar_grid(sp_val, water_val, sp_out: bool, max_water: float | None):
-    """'pass' entra na cópia. 'fail' está fora dos filtros. 'unknown' fica de fora da cópia e não é apagado."""
     motivos = []
     fail = False
     unknown = False
     if not sp_out:
-        if sp_val is True:
-            pass
-        elif sp_val is False:
+        if sp_val is False:
             fail = True
-            motivos.append("fora de SP (sp_inside=false)")
-        else:
+            motivos.append("fora de SP")
+        elif sp_val is None:
             unknown = True
             motivos.append("sp_inside ausente")
     if max_water is not None:
@@ -380,9 +143,7 @@ def classificar_grid(sp_val, water_val, sp_out: bool, max_water: float | None):
             motivos.append("water_percent ausente")
         elif water_val >= max_water:
             fail = True
-            motivos.append(
-                f"water_percent={_fmt_num(water_val)} >= {_fmt_num(max_water)}"
-            )
+            motivos.append(f"agua={_fmt_num(water_val)}% >= {_fmt_num(max_water)}%")
     if fail:
         return "fail", "; ".join(motivos)
     if unknown:
@@ -390,11 +151,23 @@ def classificar_grid(sp_val, water_val, sp_out: bool, max_water: float | None):
     return "pass", ""
 
 
-_STATUS_RANK = {"unknown": 0, "fail": 1, "pass": 2}
+def _extrair_id(row_dict: dict) -> str | None:
+    layer = row_dict.get("layer")
+    col = ID_COLUMN_BY_LAYER.get(layer)
+    if col and row_dict.get(col):
+        return str(row_dict[col]).strip()
+    for c in AUTO_ID_COLUMNS:
+        v = row_dict.get(c)
+        if v:
+            return str(v).strip()
+    return None
 
 
+# =============================================================================
+# Índice rápido por Trie
+# =============================================================================
 class _IdTrie:
-    """Casa o nome do .laz com o id de tile mais longo (mesma borda do match preciso)."""
+    """Casa o nome do arquivo com o id de tile mais longo."""
 
     def __init__(self):
         self.root: dict = {}
@@ -422,226 +195,299 @@ class _IdTrie:
         return found
 
 
-def _agregar_status_tiles(artic) -> dict:
-    """Por id de tile: pass ganha de fail, fail ganha de unknown."""
+def indexar_arquivos_origem(pasta: str, tile_ids: list[str], cascata: bool) -> dict[str, list[str]]:
+    if not os.path.isdir(pasta):
+        print(f"  [AVISO] Pasta de origem não existe: {pasta}", flush=True)
+        return {}
+
+    t0 = time.time()
+    print(f"  Indexando origem {pasta} com scandir...", flush=True)
+    trie = _IdTrie()
+    if cascata:
+        for tid in tile_ids:
+            partes = tid.split("-")
+            while partes:
+                trie.add("-".join(partes))
+                partes.pop()
+    else:
+        for tid in tile_ids:
+            trie.add(tid)
+
+    indice: dict[str, list[str]] = {}
+    lidos = 0
+    with os.scandir(pasta) as it:
+        for entry in it:
+            lidos += 1
+            nome = entry.name
+            ext = os.path.splitext(nome)[1].lower()
+            if ext in VALID_EXTS:
+                match = trie.longest_match(nome)
+                if match:
+                    indice.setdefault(match.casefold(), []).append(nome)
+            if lidos % 10000 == 0:
+                print(f"    -> {lidos} arquivos lidos na origem...", flush=True)
+
+    print(
+        f"  Origem indexada em {time.time() - t0:.2f}s "
+        f"({lidos} arquivos lidos | {len(indice)} tiles encontrados).",
+        flush=True,
+    )
+    return indice
+
+
+def buscar_no_indice(indice: dict[str, list[str]], tile_id: str, cascata: bool) -> list[str]:
+    if not cascata:
+        return indice.get(tile_id.casefold(), [])
+    partes = tile_id.split("-")
+    while partes:
+        chave = "-".join(partes).casefold()
+        if chave in indice:
+            return indice[chave]
+        partes.pop()
+    return []
+
+
+# =============================================================================
+# ETAPA 0 (RÁPIDA): Leitura do GPKG direto via SQLite (sem geometrias)
+# =============================================================================
+def selecionar_grids_sqlite(articulacao_path: str, artic_layer: str, sp_out: bool, max_water: float | None):
+    print("\n[ETAPA 0] Lendo GPKG direto via SQLite (modo ultra-rápido, sem geometrias)...", flush=True)
+    t0 = time.time()
+
+    con = sqlite3.connect(articulacao_path)
+    try:
+        cur = con.cursor()
+        cur.execute(f'PRAGMA table_info("{artic_layer}")')
+        cols_info = cur.fetchall()
+        if not cols_info:
+            raise SystemExit(f"[ABORTA] Camada '{artic_layer}' não encontrada em {articulacao_path}")
+
+        col_map = {c[1].casefold(): c[1] for c in cols_info}
+        col_sp = col_map.get("sp_inside")
+        col_water = col_map.get("water_percent")
+
+        if not sp_out and col_sp is None:
+            raise SystemExit("[ABORTA] Coluna sp_inside não encontrada no GPKG.")
+        if max_water is not None and col_water is None:
+            raise SystemExit("[ABORTA] Coluna water_percent não encontrada no GPKG.")
+
+        desejadas = ["layer", "NOMENC_2K", "NOMENC_5K", "NOMENC_10K", "sp_inside", "water_percent"]
+        selecionadas = []
+        chaves = []
+        for nome in desejadas:
+            real = col_map.get(nome.casefold())
+            if real:
+                selecionadas.append(f'"{real}"')
+                chaves.append(nome)
+
+        query = f'SELECT {", ".join(selecionadas)} FROM "{artic_layer}"'
+        cur.execute(query)
+
+        tile_status = {}
+        tiles = []
+        seen = set()
+        n_pass = n_fail = n_unknown = total_rows = 0
+
+        for row in cur:
+            total_rows += 1
+            d = dict(zip(chaves, row))
+            sp_val = sp_inside_valor(d.get("sp_inside")) if col_sp else None
+            water_val = water_percent_valor(d.get("water_percent")) if col_water else None
+            status, motivo = classificar_grid(sp_val, water_val, sp_out, max_water)
+
+            if status == "pass":
+                n_pass += 1
+            elif status == "fail":
+                n_fail += 1
+            else:
+                n_unknown += 1
+
+            tid = _extrair_id(d)
+            if not tid:
+                continue
+
+            key = tid.casefold()
+            prev = tile_status.get(key)
+            if prev is None or _STATUS_RANK[status] > _STATUS_RANK[prev["status"]]:
+                tile_status[key] = {"id": tid, "status": status, "motivo": motivo}
+            elif status == "fail" and prev["status"] == "fail" and motivo and motivo not in prev["motivo"]:
+                tile_status[key]["motivo"] = f"{prev['motivo']}; {motivo}"
+
+            if status == "pass" and tid not in seen:
+                seen.add(tid)
+                tiles.append({"tile": tid, "origem": d.get("layer", "?")})
+    finally:
+        con.close()
+
+    print(
+        f"  Lido em {time.time() - t0:.2f}s | Feições: {total_rows} | "
+        f"PASS: {n_pass} | FAIL: {n_fail} | UNKNOWN: {n_unknown}",
+        flush=True,
+    )
+    print(f"  Tiles únicos válidos para transferência: {len(tiles)}", flush=True)
+    return tiles, None, tile_status
+
+
+# =============================================================================
+# ETAPA 0 (FALLBACK): GeoPandas (usado apenas se houver AOI real ou cobertura)
+# =============================================================================
+def selecionar_grids_geopandas(articulacao_path, artic_layer, aoi_path, aoi_layer, sp_out, max_water):
+    import geopandas as gpd
+
+    print("\n[ETAPA 0] Lendo GPKG via GeoPandas (AOI ou cobertura ativa)...", flush=True)
+    t0 = time.time()
+    artic = gpd.read_file(articulacao_path, layer=artic_layer)
+    print(f"  Lido em {time.time() - t0:.1f}s | Feições: {len(artic)}", flush=True)
+
+    col_map = {str(c).casefold(): c for c in artic.columns}
+    col_sp = col_map.get("sp_inside")
+    col_water = col_map.get("water_percent")
+    if not sp_out and col_sp is None:
+        raise SystemExit("[ABORTA] Coluna sp_inside não encontrada no GPKG.")
+    if max_water is not None and col_water is None:
+        raise SystemExit("[ABORTA] Coluna water_percent não encontrada no GPKG.")
+
+    sp_vals = artic[col_sp].map(sp_inside_valor).tolist() if col_sp else [None] * len(artic)
+    water_vals = artic[col_water].map(water_percent_valor).tolist() if col_water else [None] * len(artic)
+
+    statuses, motivos = [], []
+    for sp_v, w_v in zip(sp_vals, water_vals):
+        st, mot = classificar_grid(sp_v, w_v, sp_out, max_water)
+        statuses.append(st)
+        motivos.append(mot)
+
+    artic = artic.copy()
+    artic["__param_status"] = statuses
+    artic["__param_motivo"] = motivos
+    artic["__tile_id"] = [_extrair_id(r) for r in artic.to_dict("records")]
+
     tile_status = {}
-    for tid, status, motivo in zip(
-        artic["__tile_id"], artic["__param_status"], artic["__param_motivo"]
-    ):
-        if not isinstance(tid, str) or not tid:
+    for tid, status, motivo in zip(artic["__tile_id"], statuses, motivos):
+        if not tid:
             continue
         key = tid.casefold()
         prev = tile_status.get(key)
         if prev is None or _STATUS_RANK[status] > _STATUS_RANK[prev["status"]]:
             tile_status[key] = {"id": tid, "status": status, "motivo": motivo}
-        elif (
-            status == "fail"
-            and prev["status"] == "fail"
-            and motivo
-            and motivo not in prev["motivo"]
-        ):
-            tile_status[key]["motivo"] = f"{prev['motivo']}; {motivo}"
-    return tile_status
 
-
-def selecionar_grids(
-    articulacao_path,
-    artic_layer,
-    aoi_path,
-    aoi_layer,
-    sp_out: bool,
-    max_water: float | None,
-):
-    print("Lendo articulação mesclada...")
-    artic = gpd.read_file(articulacao_path, layer=artic_layer)
-    print(f"  Feições na articulação: {len(artic)}  | CRS: {artic.crs}")
-
-    col_sp = _nome_coluna(artic, "sp_inside")
-    col_water = _nome_coluna(artic, "water_percent")
-    if not sp_out and col_sp is None:
-        print(
-            "[ABORTA] Coluna sp_inside não está na articulação. "
-            "SP_OUT=false precisa dela (ou use SP_OUT=true)."
-        )
-        raise SystemExit(2)
-    if max_water is not None and col_water is None:
-        print(
-            "[ABORTA] Coluna water_percent não está na articulação. "
-            "Esvazie MAX_WATER_PERCENT para ignorar esse filtro."
-        )
-        raise SystemExit(2)
-
-    if col_sp is not None:
-        sp_vals = artic[col_sp].map(sp_inside_valor).tolist()
-    else:
-        sp_vals = [None] * len(artic)
-    if col_water is not None:
-        water_vals = artic[col_water].map(water_percent_valor).tolist()
-    else:
-        water_vals = [None] * len(artic)
-
-    statuses = []
-    motivos = []
-    for sp_val, water_val in zip(sp_vals, water_vals):
-        status, motivo = classificar_grid(sp_val, water_val, sp_out, max_water)
-        statuses.append(status)
-        motivos.append(motivo)
-
-    artic = artic.copy()
-    artic["__param_status"] = statuses
-    artic["__param_motivo"] = motivos
-    artic["__tile_id"] = artic.apply(id_do_grid, axis=1)
-
-    n_pass = statuses.count("pass")
-    n_fail = statuses.count("fail")
-    n_unknown = statuses.count("unknown")
-    print("Filtros de atributo:")
-    if sp_out:
-        print("  SP_OUT=true: dentro e fora de SP")
-    else:
-        n_in = sum(v is True for v in sp_vals)
-        n_out = sum(v is False for v in sp_vals)
-        n_sp_na = sum(v is None for v in sp_vals)
-        print(
-            f"  SP_OUT=false: sp_inside=true {n_in} | fora {n_out} | sem valor {n_sp_na}"
-        )
-    if max_water is None:
-        print("  Água: filtro desligado")
-    else:
-        n_baixo = sum(v is not None and v < max_water for v in water_vals)
-        n_alto = sum(v is not None and v >= max_water for v in water_vals)
-        n_w_na = sum(v is None for v in water_vals)
-        print(
-            f"  Água: water_percent < {_fmt_num(max_water)} "
-            f"-> {n_baixo} entram | {n_alto} acima ou igual | sem valor {n_w_na}"
-        )
-    print(f"  Depois dos dois filtros: entram {n_pass} | fora {n_fail} | incompletos {n_unknown}")
-
-    tile_status = _agregar_status_tiles(artic)
     keep = artic[artic["__param_status"] == "pass"].copy()
-
-    aoi_path = (aoi_path or "").strip() or None
-    if keep.empty:
-        print("  Nenhum grid passou nos filtros.")
-        sel = keep.iloc[0:0].copy()
-    elif aoi_path:
-        print(f"Lendo AOI: {aoi_path}")
-        aoi = ler_aoi(aoi_path, aoi_layer)
-        print(f"  Feições na AOI: {len(aoi)}  | CRS: {aoi.crs}")
-        if aoi.crs is None:
-            raise ValueError(
-                "A AOI não tem CRS definido. Defina o CRS do arquivo e tente de novo."
-            )
+    if aoi_path and not keep.empty:
+        print(f"  Cruzando com AOI: {aoi_path} ...", flush=True)
+        ext = os.path.splitext(aoi_path)[1].lower()
+        if ext == ".kmz":
+            with zipfile.ZipFile(aoi_path) as zf:
+                kml = [n for n in zf.namelist() if n.lower().endswith(".kml")][0]
+                aoi_path = zf.extract(kml, tempfile.mkdtemp(prefix="aoi_kmz_"))
+                aoi_layer = None
+        aoi = gpd.read_file(aoi_path, layer=aoi_layer) if aoi_layer else gpd.read_file(aoi_path)
+        aoi = aoi[aoi.geometry.notna()].copy()
         if artic.crs is not None and aoi.crs != artic.crs:
-            print(f"  Reprojetando AOI {aoi.crs} -> {artic.crs}")
             aoi = aoi.to_crs(artic.crs)
-        print("Cruzando AOI x articulação (intersects)...")
         sel = gpd.sjoin(keep, aoi[["geometry"]], predicate="intersects", how="inner")
         sel = sel[~sel.index.duplicated(keep="first")].copy()
-        print(f"  Grids intersectados: {len(sel)}")
     else:
-        print("AOI vazia: sem recorte espacial (todos os grids que passaram nos filtros).")
         sel = keep
 
     sel = sel[sel["__tile_id"].notna()].copy()
-    tiles = []
-    seen = set()
+    tiles, seen = [], set()
     for _, r in sel.iterrows():
         tid = r["__tile_id"]
-        if tid in seen:
-            continue
-        seen.add(tid)
-        tiles.append({"tile": tid, "origem": r.get("layer", "?")})
-    print(f"  Tiles únicos para copiar: {len(tiles)}")
+        if tid not in seen:
+            seen.add(tid)
+            tiles.append({"tile": tid, "origem": r.get("layer", "?")})
+    print(f"  Tiles únicos válidos: {len(tiles)}", flush=True)
     return tiles, sel, tile_status
 
 
-def _listar_amostra(titulo: str, itens, limite: int = 20) -> None:
-    print(f"{titulo}: {len(itens)}")
-    for item in itens[:limite]:
-        print(f"   - {item}")
-    if len(itens) > limite:
-        print(f"   ... e mais {len(itens) - limite}")
+# =============================================================================
+# ETAPA 1: Passar 1 a 1 nos tiles já gravados em DEST\laz
+# =============================================================================
+def limpar_laz_um_a_um(args, tile_status: dict) -> None:
+    print("\n" + "=" * 65)
+    print("[ETAPA 1] VERIFICANDO 1 A 1 OS .LAZ JÁ GRAVADOS NO DESTINO")
+    print("=" * 65, flush=True)
 
-
-def apagar_laz_fora_dos_parametros(args, tile_status: dict) -> None:
-    print("\n" + "!" * 60)
-    print("APAGAR LAZ FORA DOS PARAMETROS (DEST\\laz)")
-    print("!" * 60)
-    print("A AOI não entra aqui. Só SP_OUT e MAX_WATER_PERCENT.")
     if args.sp_out and args.max_water_percent is None:
-        print("SP_OUT=true e MAX_WATER_PERCENT vazio: não há o que esteja fora. Nada será apagado.")
+        print("  SP_OUT=true e sem limite de água: nada a apagar.", flush=True)
         return
 
-    dest_laz = os.path.normcase(os.path.abspath(os.path.join(args.dest, "laz")))
+    dest_laz = os.path.abspath(os.path.join(args.dest, "laz"))
     if not os.path.isdir(dest_laz):
-        print(f"Pasta de LAZ no destino não existe (nada a apagar): {dest_laz}")
+        print(f"  Pasta {dest_laz} ainda não existe. Nada para verificar.", flush=True)
         return
 
     trie = _IdTrie()
     for info in tile_status.values():
         trie.add(info["id"])
 
-    apagar = []
-    manter_ok = 0
-    sem_grid = []
-    incerto = []
-    for name in sorted(os.listdir(dest_laz)):
-        path = os.path.abspath(os.path.join(dest_laz, name))
-        if os.path.normcase(os.path.dirname(path)) != dest_laz:
-            continue
-        if not os.path.isfile(path):
-            continue
-        if os.path.splitext(name)[1].lower() != ".laz":
-            continue
-        tid = trie.longest_match(name)
-        if tid is None:
-            sem_grid.append(name)
-            continue
-        info = tile_status.get(tid.casefold())
-        if info is None or info["status"] == "pass":
-            manter_ok += 1
-            continue
-        if info["status"] == "unknown":
-            incerto.append(f"{name}  ({info['motivo']})")
-            continue
-        apagar.append((name, path, info["motivo"]))
+    print(f"  Varrendo {dest_laz} (resumo a cada 500 arquivos; apagados saem na hora)...\n", flush=True)
 
-    print(f"LAZ que continuam dentro dos filtros: {manter_ok}")
-    _listar_amostra("LAZ sem grid correspondente (mantidos)", sem_grid)
-    _listar_amostra("LAZ com valor ausente (mantidos)", incerto)
-    print(f"LAZ a apagar: {len(apagar)}")
-    for name, _, motivo in apagar:
-        prefixo = "[DRY-RUN] apagaria" if args.dry_run else "apagando"
-        print(f"   {prefixo}: {name}  ({motivo})")
-
-    if args.dry_run:
-        print("[DRY-RUN] Nenhum arquivo foi apagado.")
-        return
-    if not apagar:
-        print("Nada a apagar.")
-        return
-
+    mantidos = apagados = sem_grid = incertos = erros = lidos = 0
     log_path = os.path.join(dest_laz, "_delete_laz_out_of_parameters.log")
-    apagados = 0
-    with open(log_path, "a", encoding="utf-8") as log:
-        log.write(
+    log_file = None if args.dry_run else open(log_path, "a", encoding="utf-8")
+    if log_file:
+        log_file.write(
             f"\n# {time.strftime('%Y-%m-%d %H:%M:%S')} "
             f"sp_out={args.sp_out} max_water={args.max_water_percent}\n"
         )
-        for name, path, motivo in apagar:
-            try:
-                os.remove(path)
-                apagados += 1
-                log.write(f"{name}\t{motivo}\n")
-            except OSError as exc:
-                print(f"   !! ERRO ao apagar {name}: {exc}")
-                log.write(f"ERRO\t{name}\t{exc}\n")
-    print(f"Apagados: {apagados} de {len(apagar)}. Registro: {log_path}")
+
+    try:
+        with os.scandir(dest_laz) as it:
+            for entry in it:
+                name = entry.name
+                if not name.lower().endswith(".laz") or not entry.is_file():
+                    continue
+
+                lidos += 1
+                tid = trie.longest_match(name)
+
+                if tid is None:
+                    sem_grid += 1
+                else:
+                    info = tile_status.get(tid.casefold())
+                    if info is None or info["status"] == "pass":
+                        mantidos += 1
+                    elif info["status"] == "unknown":
+                        incertos += 1
+                    else:
+                        if args.dry_run:
+                            apagados += 1
+                            print(f"  [{lidos}] [DRY-RUN] APAGARIA ({info['motivo']}): {name}", flush=True)
+                        else:
+                            try:
+                                os.remove(entry.path)
+                                apagados += 1
+                                print(f"  [{lidos}] APAGADO ({info['motivo']}): {name}", flush=True)
+                                if log_file:
+                                    log_file.write(f"{name}\t{info['motivo']}\n")
+                            except OSError as exc:
+                                erros += 1
+                                print(f"  [{lidos}] ERRO AO APAGAR {name}: {exc}", flush=True)
+                                if log_file:
+                                    log_file.write(f"ERRO\t{name}\t{exc}\n")
+
+                if lidos % 500 == 0:
+                    print(
+                        f"  ... Verificados: {lidos} | Mantidos: {mantidos} | "
+                        f"Apagados: {apagados} | Sem grid: {sem_grid}",
+                        flush=True,
+                    )
+    finally:
+        if log_file:
+            log_file.close()
+
+    print("\n--- Resumo Etapa 1 (Limpeza) ---", flush=True)
+    print(f"  Total verificados  : {lidos}")
+    print(f"  Mantidos (OK)      : {mantidos}")
+    print(f"  Apagados           : {apagados}")
+    print(f"  Sem grid (mantidos): {sem_grid}")
+    print(f"  Incertos (mantidos): {incertos}")
+    if erros:
+        print(f"  Erros              : {erros}")
 
 
 # =============================================================================
-# Transferência
+# ETAPA 2: Transferir 1 a 1 os tiles válidos
 # =============================================================================
 def transferir(args) -> None:
     tipos = []
@@ -652,12 +498,10 @@ def transferir(args) -> None:
     if args.ir:
         tipos.append("IR")
     if not tipos:
-        print("[ABORTA] Nenhum tipo selecionado (não use --no-laz/--no-rgb/--no-ir juntos).")
+        print("[ABORTA] Nenhum tipo selecionado.")
         return
 
-    # G:\. no .bat vira G:\ aqui. O CMD não aceita set "DEST=G:\".
     args.dest = os.path.abspath(args.dest)
-
     sources = {"LAZ": args.source_laz, "RGB": args.source_rgb, "IR": args.source_ir}
     dests = {
         "LAZ": os.path.join(args.dest, "laz"),
@@ -665,258 +509,212 @@ def transferir(args) -> None:
         "IR": os.path.join(args.dest, "ir"),
     }
 
-    aoi = (args.aoi or "").strip() or None
-    print("AOI:", aoi or "(vazia = sem recorte espacial)")
-    print(
-        "SP_OUT:",
-        "true (dentro e fora de SP)" if args.sp_out else "false (só sp_inside=true)",
-    )
-    if args.max_water_percent is None:
-        print("MAX_WATER_PERCENT: (vazio = ignora water_percent)")
-    else:
-        print(f"MAX_WATER_PERCENT: water_percent < {_fmt_num(args.max_water_percent)}")
-    print(
-        "Apagar LAZ fora dos filtros:",
-        "SIM" if args.delete_laz_out_of_parameters else "não",
-    )
+    aoi_path = (args.aoi or "").strip() or None
+    if aoi_path and os.path.abspath(aoi_path).casefold() == os.path.abspath(args.articulacao).casefold():
+        print("[AVISO] AOI é o próprio arquivo de articulação -> ignorando recorte espacial.", flush=True)
+        aoi_path = None
 
-    tiles, sel, tile_status = selecionar_grids(
-        args.articulacao,
-        args.articulacao_layer,
-        aoi,
-        args.aoi_layer,
-        args.sp_out,
-        args.max_water_percent,
-    )
+    if aoi_path is None and not args.cobertura_out:
+        tiles, sel, tile_status = selecionar_grids_sqlite(
+            args.articulacao, args.articulacao_layer, args.sp_out, args.max_water_percent
+        )
+    else:
+        tiles, sel, tile_status = selecionar_grids_geopandas(
+            args.articulacao, args.articulacao_layer, aoi_path, args.aoi_layer,
+            args.sp_out, args.max_water_percent
+        )
+
     if args.delete_laz_out_of_parameters:
-        apagar_laz_fora_dos_parametros(args, tile_status)
+        limpar_laz_um_a_um(args, tile_status)
+
     if not tiles:
-        print("\n[ABORTA] Nenhum tile para copiar. Encerrando.")
+        print("\n[FIM] Nenhum tile válido para transferir.")
         return
+
+    print("\n" + "=" * 65)
+    print("[ETAPA 2] TRANSFERINDO TILES 1 A 1")
+    print("=" * 65, flush=True)
 
     if not args.dry_run:
         for t in tipos:
             os.makedirs(dests[t], exist_ok=True)
 
-    # Listagens de origem e destino
-    arq_origem = {}
+    tile_ids = [item["tile"] for item in tiles]
+    indices_origem = {}
     arq_dest = {}
     for t in tipos:
-        src = sources[t]
-        arq_origem[t] = os.listdir(src) if os.path.exists(src) else []
-        if not arq_origem[t]:
-            print(f"[AVISO] Origem {t} vazia ou inexistente: {src}")
-        arq_dest[t] = set(os.listdir(dests[t])) if os.path.isdir(dests[t]) else set()
+        indices_origem[t] = indexar_arquivos_origem(sources[t], tile_ids, cascata=(t != "LAZ"))
+        if os.path.isdir(dests[t]):
+            with os.scandir(dests[t]) as it:
+                arq_dest[t] = {e.name for e in it}
+        else:
+            arq_dest[t] = set()
 
-    # ---- Vistoria ----
-    print("\n" + "=" * 60)
-    print("VISTORIA")
-    print("=" * 60)
-
-    fila = []
-    faltantes = {t: {} for t in tipos}
-    # cobertura: tile -> {LAZ:bool, RGB:bool, IR:bool} (disponível na origem OU já no destino)
+    total = len(tiles)
+    copiados = {t: 0 for t in tipos}
+    pulados = {t: 0 for t in tipos}
+    faltantes = {t: 0 for t in tipos}
     cobertura_flags = {}
-    tamanho_total = 0
 
+    # Conta em memória pendentes vs. já existentes
+    total_a_copiar = 0
+    ja_existentes_validos = 0
     for item in tiles:
+        for t in tipos:
+            for arq in buscar_no_indice(indices_origem[t], item["tile"], cascata=(t != "LAZ")):
+                if args.overwrite or (arq not in arq_dest[t]):
+                    total_a_copiar += 1
+                else:
+                    ja_existentes_validos += 1
+
+    total_geral_arq = ja_existentes_validos + total_a_copiar
+
+    t_inicio_copia = time.time()
+    bytes_copiados = 0
+    feitos_copia = 0
+    erros_seguidos = 0
+    MAX_ERROS_SEGUIDOS = 5
+
+    print(
+        f"\nIniciando cópia: {total_a_copiar} pendentes | "
+        f"Total geral: {ja_existentes_validos}/{total_geral_arq} já no destino...\n",
+        flush=True,
+    )
+
+    for i, item in enumerate(tiles, 1):
         tile = item["tile"]
-        origem = item["origem"]
-        arquivos_tile = {t: [] for t in tipos}
         flags = {"LAZ": False, "RGB": False, "IR": False}
 
         for t in tipos:
-            # LAZ = match preciso; RGB/IR = cascata
-            if t == "LAZ":
-                enc = buscar_arquivo_preciso(arq_origem[t], tile)
-            else:
-                enc = buscar_cascata(arq_origem[t], tile)
-
-            if not enc:
-                faltantes[t].setdefault(origem, []).append(tile)
+            encontrados = buscar_no_indice(indices_origem[t], tile, cascata=(t != "LAZ"))
+            if not encontrados:
+                faltantes[t] += 1
                 continue
 
-            # existe na origem -> coberto
             flags[t] = True
-            for a in enc:
-                ja_no_destino = a in arq_dest[t]
-                if (not ja_no_destino) or args.overwrite:
-                    arquivos_tile[t].append(a)
-                    p = os.path.join(sources[t], a)
-                    if os.path.exists(p):
-                        tamanho_total += os.path.getsize(p)
+            for arq in encontrados:
+                if (arq in arq_dest[t]) and not args.overwrite:
+                    pulados[t] += 1
+                    continue
+
+                src_path = os.path.join(sources[t], arq)
+                dst_path = os.path.join(dests[t], arq)
+
+                atual_sessao = feitos_copia + 1
+                pct_sessao = (atual_sessao / total_a_copiar * 100) if total_a_copiar else 100.0
+                atual_geral = ja_existentes_validos + atual_sessao
+                pct_geral = (atual_geral / total_geral_arq * 100) if total_geral_arq else 100.0
+                progresso_str = (
+                    f"[{atual_sessao}/{total_a_copiar} ({pct_sessao:4.1f}%) | "
+                    f"Total: {atual_geral}/{total_geral_arq} ({pct_geral:4.1f}%)]"
+                )
+
+                if feitos_copia > 0:
+                    media = (time.time() - t_inicio_copia) / feitos_copia
+                    restam_arq = max(0, total_a_copiar - feitos_copia)
+                    eta_str = f" | Restam: {formatar_tempo(media * restam_arq)}"
+                else:
+                    eta_str = " | Restam: calculando..."
+
+                if args.dry_run:
+                    copiados[t] += 1
+                    feitos_copia += 1
+                    print(f"{progresso_str} [{t}] [DRY-RUN] COPIARIA: {arq}{eta_str}", flush=True)
+                else:
+                    try:
+                        tam = os.path.getsize(src_path) if os.path.exists(src_path) else 0
+                        print(
+                            f"{progresso_str} [{t}] COPIANDO ({formatar_tamanho(tam)}): {arq}{eta_str}",
+                            flush=True,
+                        )
+                        shutil.copy2(src_path, dst_path)
+                        arq_dest[t].add(arq)
+                        copiados[t] += 1
+                        feitos_copia += 1
+                        bytes_copiados += tam
+                        erros_seguidos = 0
+                    except Exception as exc:
+                        erros_seguidos += 1
+                        print(
+                            f"{progresso_str} [{t}] ERRO ({erros_seguidos}/{MAX_ERROS_SEGUIDOS}) "
+                            f"ao copiar {arq}: {exc}",
+                            flush=True,
+                        )
+                        if erros_seguidos >= MAX_ERROS_SEGUIDOS:
+                            print(
+                                f"\n[ABORTADO] {MAX_ERROS_SEGUIDOS} erros seguidos! "
+                                "Verifique se o HD desconectou ou ficou sem espaço.",
+                                flush=True,
+                            )
+                            raise SystemExit(1)
 
         cobertura_flags[tile] = flags
-        if any(arquivos_tile[t] for t in tipos):
-            fila.append({"tile": tile, "origem": origem, "arquivos": arquivos_tile})
 
-    total = len(fila)
-    print(f"Tiles com arquivos pendentes de cópia: {total}")
-    if total > 0:
-        print(f"Espaço estimado a copiar: {formatar_tamanho(tamanho_total)}")
-
-    # ---- Cópia ----
-    if args.dry_run:
-        print("\n[DRY-RUN] Nada foi copiado.")
-    elif total == 0:
-        print("\nTudo já está no destino (nada a copiar).")
-    else:
-        print("\nIniciando cópia...")
-        t0 = time.time()
-        copiados = {t: 0 for t in tipos}
-        for i, it in enumerate(fila, 1):
-            tile = it["tile"]
-            arq = it["arquivos"]
-            feitos = i - 1
-            if feitos > 0:
-                por_tile = (time.time() - t0) / feitos
-                restam = total - feitos
-                eta = f" | Restam: {formatar_tempo(por_tile * restam)} | Faltam: {restam}"
+        if i % 500 == 0 or i == total:
+            pct_sessao = (feitos_copia / total_a_copiar * 100) if total_a_copiar else 100.0
+            atual_geral = ja_existentes_validos + feitos_copia
+            pct_geral = (atual_geral / total_geral_arq * 100) if total_geral_arq else 100.0
+            if feitos_copia > 0:
+                media = (time.time() - t_inicio_copia) / feitos_copia
+                restam_arq = max(0, total_a_copiar - feitos_copia)
+                eta_resumo = f" | Restam: {formatar_tempo(media * restam_arq)}"
             else:
-                eta = " | Calculando tempo..."
-            pct = (i / total) * 100
-            print(f"\n[{pct:6.2f}%] {i}/{total} Conjunto: {tile}{eta}")
+                eta_resumo = ""
+            print(
+                f"  ... Varredura [{i}/{total}] | "
+                f"Sessão: {feitos_copia}/{total_a_copiar} ({pct_sessao:4.1f}%) | "
+                f"Total: {atual_geral}/{total_geral_arq} ({pct_geral:4.1f}%){eta_resumo}",
+                flush=True,
+            )
 
-            for t in tipos:
-                if not arq[t]:
-                    continue
-                for a in arq[t]:
-                    try:
-                        print(f"   -> {t}: {a}")
-                        shutil.copy2(
-                            os.path.join(sources[t], a), os.path.join(dests[t], a)
-                        )
-                        copiados[t] += 1
-                    except Exception as exc:
-                        print(f"   !! ERRO ao copiar {a}: {exc}")
-
-        print("\nCopiados nesta sessão:")
-        for t in tipos:
-            print(f"  {t}: {copiados[t]}")
-
-    # ---- Relatório de faltantes ----
-    print("\n" + "#" * 60)
-    print("RELATÓRIO")
-    print("#" * 60)
-    print(f"Tiles verificados: {len(tiles)}")
-    for t in tipos:
-        if faltantes[t]:
-            n = sum(len(set(v)) for v in faltantes[t].values())
-            print(f"\n[{t}] NÃO localizados na origem ({n}):")
-            for origem, lista in faltantes[t].items():
-                for x in sorted(set(lista)):
-                    print(f"   - {x}  ({origem})")
-        else:
-            print(f"\n[{t}] Todos localizados.")
-
-    # ---- Cobertura (opcional) ----
-    if args.cobertura_out:
-        escrever_cobertura(sel, cobertura_flags, tipos, args)
-
-
-def escrever_cobertura(sel, cobertura_flags, tipos, args) -> None:
-    print("\n" + "=" * 60)
-    print(f"COBERTURA -> {args.cobertura_out}")
-    print("=" * 60)
-
+def escrever_cobertura(sel, cobertura_flags, args) -> None:
+    print(f"\nGravando cobertura em {args.cobertura_out}...", flush=True)
     cov = sel.copy()
-    cov["has_laz"] = 0
-    cov["has_rgb"] = 0
-    cov["has_ir"] = 0
-    for idx, r in cov.iterrows():
-        flags = cobertura_flags.get(r["__tile_id"], {})
-        cov.at[idx, "has_laz"] = int(bool(flags.get("LAZ")))
-        cov.at[idx, "has_rgb"] = int(bool(flags.get("RGB")))
-        cov.at[idx, "has_ir"] = int(bool(flags.get("IR")))
-
+    cov["has_laz"] = [int(bool(cobertura_flags.get(tid, {}).get("LAZ"))) for tid in cov["__tile_id"]]
+    cov["has_rgb"] = [int(bool(cobertura_flags.get(tid, {}).get("RGB"))) for tid in cov["__tile_id"]]
+    cov["has_ir"] = [int(bool(cobertura_flags.get(tid, {}).get("IR"))) for tid in cov["__tile_id"]]
     cov = cov[(cov["has_laz"] == 1) | (cov["has_rgb"] == 1) | (cov["has_ir"] == 1)].copy()
     keep_cols = [c for c in ["layer", "NOMENC_2K", "NOMENC_5K", "NOMENC_10K",
                              "has_laz", "has_rgb", "has_ir", "geometry"] if c in cov.columns]
     cov = cov[keep_cols]
-    print(f"  Grids na cobertura desta rodada: {len(cov)}")
-
-    if args.cobertura_append and os.path.exists(args.cobertura_out):
-        try:
-            antigo = gpd.read_file(args.cobertura_out)
-            if antigo.crs is not None and antigo.crs != cov.crs:
-                antigo = antigo.to_crs(cov.crs)
-            juntos = pd.concat([antigo, cov], ignore_index=True)
-            chave = [c for c in ["layer", "NOMENC_2K", "NOMENC_5K", "NOMENC_10K"] if c in juntos.columns]
-            if chave:
-                juntos = juntos.drop_duplicates(subset=chave, keep="last")
-            cov = gpd.GeoDataFrame(juntos, geometry="geometry", crs=cov.crs)
-            print(f"  Append: total após mesclar com existente: {len(cov)}")
-        except Exception as exc:
-            print(f"  [AVISO] Falha ao ler cobertura existente p/ append: {exc}")
-
     ext = os.path.splitext(args.cobertura_out)[1].lower()
-    driver = {".gpkg": "GPKG", ".geojson": "GeoJSON", ".json": "GeoJSON",
-              ".shp": "ESRI Shapefile"}.get(ext, "GPKG")
+    driver = {".gpkg": "GPKG", ".geojson": "GeoJSON", ".json": "GeoJSON", ".shp": "ESRI Shapefile"}.get(ext, "GPKG")
     os.makedirs(os.path.dirname(os.path.abspath(args.cobertura_out)) or ".", exist_ok=True)
     if driver == "GPKG":
         cov.to_file(args.cobertura_out, layer="cobertura", driver="GPKG")
     else:
         cov.to_file(args.cobertura_out, driver=driver)
-    print("  Cobertura gravada.")
+    print("  Cobertura gravada.", flush=True)
 
 
 # =============================================================================
-# CLI
+# CLI (100% compatível com o .bat)
 # =============================================================================
 def _float_ou_vazio(value: str):
     texto = str(value).strip()
-    if texto == "":
-        return None
-    return float(texto)
+    return None if texto == "" else float(texto)
 
 
 def parse_args():
-    p = argparse.ArgumentParser(
-        description="Transfere tiles LAZ/RGB/IR do IGC/SP. AOI opcional; "
-                    "sem AOI usa os grids que passarem em sp_inside e water_percent.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    p.add_argument("--aoi", default=None,
-                   help="Arquivo espacial da área de interesse "
-                        "(.shp/.geojson/.gpkg/.kml/.kmz). "
-                        "Vazio: sem recorte espacial.")
-    p.add_argument("--sp-out", action=argparse.BooleanOptionalAction, default=False,
-                   help="Incluir grids fora de SP. Padrão: só sp_inside=true.")
-    p.add_argument("--max-water-percent", type=_float_ou_vazio, default=None,
-                   help="Só grids com water_percent menor que este valor. "
-                        "Vazio: ignora a coluna.")
-    p.add_argument("--delete-laz-out-of-parameters", action="store_true",
-                   help="Apaga .laz já em DEST/laz cujo grid está fora de "
-                        "--sp-out e --max-water-percent. Não usa a AOI.")
-    p.add_argument("--aoi-layer", default=None,
-                   help="Nome da camada dentro da AOI (para .gpkg com várias camadas).")
-    p.add_argument("--articulacao", default=DEFAULT_ARTICULACAO,
-                   help="GeoPackage da articulação mesclada.")
-    p.add_argument("--articulacao-layer", default=DEFAULT_ARTIC_LAYER,
-                   help="Camada da articulação dentro do GeoPackage.")
-
-    p.add_argument("--source-laz", default=DEFAULT_SRC_LAZ, help="Pasta de origem dos LAZ.")
-    p.add_argument("--source-rgb", default=DEFAULT_SRC_RGB, help="Pasta de origem dos RGB.")
-    p.add_argument("--source-ir", default=DEFAULT_SRC_IR, help="Pasta de origem dos IR.")
-    p.add_argument("--dest", default=DEFAULT_DEST,
-                   help="Pasta de destino (serão criadas subpastas laz/rgb/ir).")
-
-    p.add_argument("--laz", action=argparse.BooleanOptionalAction, default=True,
-                   help="Copiar LAZ (use --no-laz para desativar).")
-    p.add_argument("--rgb", action=argparse.BooleanOptionalAction, default=True,
-                   help="Copiar RGB (use --no-rgb para desativar).")
-    p.add_argument("--ir", action=argparse.BooleanOptionalAction, default=True,
-                   help="Copiar IR (use --no-ir para desativar).")
-
-    p.add_argument("--overwrite", action="store_true",
-                   help="Recopiar arquivos que já existem no destino.")
-    p.add_argument("--dry-run", action="store_true",
-                   help="Só vistoria; não copia e não apaga nada.")
-
-    p.add_argument("--cobertura-out", default=None,
-                   help="Se informado, grava um arquivo espacial com os grids cobertos.")
-    p.add_argument("--cobertura-append", action="store_true",
-                   help="Incrementa (append+dedup) uma cobertura já existente.")
+    p = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument("--aoi", default=None)
+    p.add_argument("--sp-out", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--max-water-percent", type=_float_ou_vazio, default=None)
+    p.add_argument("--delete-laz-out-of-parameters", action="store_true")
+    p.add_argument("--aoi-layer", default=None)
+    p.add_argument("--articulacao", default=DEFAULT_ARTICULACAO)
+    p.add_argument("--articulacao-layer", default=DEFAULT_ARTIC_LAYER)
+    p.add_argument("--source-laz", default=DEFAULT_SRC_LAZ)
+    p.add_argument("--source-rgb", default=DEFAULT_SRC_RGB)
+    p.add_argument("--source-ir", default=DEFAULT_SRC_IR)
+    p.add_argument("--dest", default=DEFAULT_DEST)
+    p.add_argument("--laz", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--rgb", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--ir", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--cobertura-out", default=None)
+    p.add_argument("--cobertura-append", action="store_true")
     return p.parse_args()
 
 
