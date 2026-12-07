@@ -52,7 +52,7 @@ set "SP_OUT=false"
 
 REM >>> So grids com water_percent menor que este numero.
 REM >>> Vazio (set "MAX_WATER_PERCENT=") = ignora a coluna e pega qualquer agua.
-set "MAX_WATER_PERCENT=50"
+set "MAX_WATER_PERCENT=40"
 
 REM >>> true = APAGA .laz ja em DEST\laz que ficaram fora de SP_OUT e de
 REM >>> MAX_WATER_PERCENT neste run. Nao usa a AOI.

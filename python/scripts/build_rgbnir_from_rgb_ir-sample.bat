@@ -7,7 +7,20 @@ chcp 65001 >nul
 REM =====================================================================
 REM  Copie para: build_rgbnir_from_rgb_ir.bat  (local, fora do git)
 REM  Edite a copia (caminhos E:/F:/G: etc.).
+REM
+REM  INSIDE_SP=true  -> so rasters dentro de SP.
+REM  INSIDE_SP=false -> tambem funde fora de SP, depois dos de dentro.
+REM
+REM  MAX_WATER_PERCENT=40 -> so tiles com water_percent menor que 40.
+REM  Vazio (set "MAX_WATER_PERCENT=") = ignora a coluna.
 REM =====================================================================
+
+REM >>> true = so dentro de SP. false = tambem fora de SP (depois).
+set "INSIDE_SP=true"
+
+REM >>> So grids com water_percent menor que este numero.
+REM >>> Vazio (set "MAX_WATER_PERCENT=") = ignora a coluna e pega qualquer agua.
+set "MAX_WATER_PERCENT=40"
 
 set "PYTHONUNBUFFERED=1"
 set "PYTHONIOENCODING=utf-8"
@@ -22,6 +35,23 @@ echo  IR     F:\IR
 echo  Saida  G:\RGBNIR
 echo  Retoma sozinho: o que ja estiver em G:\RGBNIR e pulado.
 echo  Planilhas: rgbnir_summary.csv e rgbnir_registry.csv
+echo  INSIDE_SP: %INSIDE_SP%
+if /I "%INSIDE_SP%"=="false" (
+  echo            false = dentro e depois fora de SP
+) else if /I "%INSIDE_SP%"=="0" (
+  echo            false = dentro e depois fora de SP
+) else if /I "%INSIDE_SP%"=="no" (
+  echo            false = dentro e depois fora de SP
+) else if /I "%INSIDE_SP%"=="nao" (
+  echo            false = dentro e depois fora de SP
+) else (
+  echo            true = so dentro de SP
+)
+if "%MAX_WATER_PERCENT%"=="" (
+  echo  Agua    : sem limite
+) else (
+  echo  Agua    : water_percent ^< %MAX_WATER_PERCENT%
+)
 echo ============================================================
 echo.
 
@@ -38,11 +68,19 @@ if not defined PY (
     exit /b 2
 )
 
+set "INSIDE_ARG=--inside-sp"
+if /I "%INSIDE_SP%"=="false" set "INSIDE_ARG=--no-inside-sp"
+if /I "%INSIDE_SP%"=="0" set "INSIDE_ARG=--no-inside-sp"
+if /I "%INSIDE_SP%"=="no" set "INSIDE_ARG=--no-inside-sp"
+if /I "%INSIDE_SP%"=="nao" set "INSIDE_ARG=--no-inside-sp"
+set "WATER_ARG="
+if not "%MAX_WATER_PERCENT%"=="" set WATER_ARG=--max-water-percent %MAX_WATER_PERCENT%
+
 echo Usando: %PY%
 echo Argumentos extras: %*
 echo.
 
-%PY% -u "%~dp0build_rgbnir_from_rgb_ir.py" %*
+%PY% -u "%~dp0build_rgbnir_from_rgb_ir.py" %INSIDE_ARG% %WATER_ARG% %*
 set "RC=%ERRORLEVEL%"
 
 echo.

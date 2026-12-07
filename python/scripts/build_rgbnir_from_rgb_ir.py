@@ -66,13 +66,20 @@ band 4 is copied and the filename stays as above. When the grids differ, band
 4 is warped with nearest neighbor (``rasterio.warp.reproject``) and the
 filename gains ``-resampled`` before the extension (``<ID>-resampled.tif``).
 
-Only tiles that intersect Sao Paulo are fused. The state polygons come from
-``data/sp-bounds.gpkg``, already split into two layers: ``epsg31982`` and
-``epsg31983``. A TIFF is compared with the layer of the same EPSG. The script
-does not reproject that polygon. Each TIFF is tested by its header bounds,
-not by its pixels. That result is stored in ``rgbnir_sp_vistoria.csv`` and
-reused on the next run. Set ``FORCE_SP_VISTORIA = True`` or pass ``--force-sp``
-to compare every TIFF again.
+By default only tiles that intersect Sao Paulo are fused (``--inside-sp``).
+Pass ``--no-inside-sp`` to also fuse outside tiles, after the inside ones.
+The state polygons come from ``data/sp-bounds.gpkg``, already split into two
+layers: ``epsg31982`` and ``epsg31983``. A TIFF is compared with the layer of
+the same EPSG. The script does not reproject that polygon. Each TIFF is tested
+by its header bounds, not by its pixels. That result is stored in
+``rgbnir_sp_vistoria.csv`` and reused on the next run. Set
+``FORCE_SP_VISTORIA = True`` or pass ``--force-sp`` to compare every TIFF again.
+
+``--max-water-percent 40`` keeps only tiles whose articulation
+``water_percent`` is lower than 40. A missing value, or an id that is not in
+the articulation, stays out of the fusion. Omit the flag to ignore the column.
+When the same id is shared by several cells, the highest ``water_percent``
+wins. The sample ``.bat`` sets this to 40.
 
 When every pair is already on disk (or the queue finishes with nothing left),
 the script builds external ``.tif.ovr`` pyramids with 5 levels around the
@@ -144,7 +151,7 @@ COBERTURA_LAYER = "cobertura"
 
 COMPRESS = "DEFLATE"
 BLOCK = 512
-VERSION = "1.13.3"
+VERSION = "1.14.0"
 
 # External .ovr after all RGBNIR tiles exist: 5 levels around full-image view
 # (2 finer e.g. 16/32 + whole ~512px factor + 2 coarser).
@@ -300,6 +307,10 @@ STATUS_HELP: list[tuple[str, str]] = [
     (
         "sem_localizacao",
         "Nao deu para ler o CRS ou o retangulo do raster, entao ele nao foi comparado com Sao Paulo e ficou de fora.",
+    ),
+    (
+        "agua",
+        "O tile ficou de fora porque water_percent na articulacao esta ausente ou nao e menor que --max-water-percent. GeoTIFF que ja existir nao e apagado.",
     ),
 ]
 
@@ -720,8 +731,32 @@ def scan_rasters(folder: Path) -> list[RasterHit]:
 _SP_LAYER_BY_EPSG = {31982: "epsg31982", 31983: "epsg31983"}
 
 
+def _water_percent_valor(value) -> float | None:
+    """Articulation water_percent as a float, or None when the cell is empty."""
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        try:
+            value = bytes(value).decode("utf-8", errors="strict").strip()
+        except UnicodeDecodeError:
+            return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number:  # NaN
+        return None
+    return number
+
+
+def _fmt_num(value: float) -> str:
+    return f"{value:.4f}".rstrip("0").rstrip(".")
+
+
 class AssignedEpsgIndex:
-    """Map tile ids (NOMENC_*) -> EPSG 31982/31983 from the articulacao GPKG."""
+    """Map tile ids (NOMENC_*) -> EPSG 31982/31983 and water_percent."""
 
     def __init__(self, path: Path, layer: str = DEFAULT_ARTIC_LAYER):
         import geopandas as gpd
@@ -729,6 +764,8 @@ class AssignedEpsgIndex:
         self.path = path
         self.layer = layer
         self._by_id: dict[str, int] = {}
+        self._water: dict[str, float | None] = {}
+        self.has_water = False
         if not path.is_file():
             raise FileNotFoundError(f"Articulacao para EPSG atribuido nao encontrada: {path}")
         log(f"Lendo EPSG por tile na articulacao: {path} | layer={layer}")
@@ -737,21 +774,46 @@ class AssignedEpsgIndex:
             raise ValueError(
                 f"A articulacao {path} nao tem a coluna 'epsg' (31982/31983 por tile)."
             )
+        water_col = next((col for col in artic.columns if str(col).casefold() == "water_percent"), None)
+        self.has_water = water_col is not None
         for _, row in artic.iterrows():
+            epsg_ok: int | None = None
             try:
                 epsg = int(float(str(row.get("epsg")).strip()))
             except (TypeError, ValueError):
-                continue
-            if epsg not in (31982, 31983):
-                continue
+                epsg = 0
+            if epsg in (31982, 31983):
+                epsg_ok = epsg
+            water = _water_percent_valor(row.get(water_col)) if water_col is not None else None
             for col in _AUTO_ID_COLUMNS:
                 value = row.get(col)
                 if value is None or (isinstance(value, float) and value != value):
                     continue
                 text = str(value).strip()
-                if text:
-                    self._by_id.setdefault(text.casefold(), epsg)
+                if not text:
+                    continue
+                key = text.casefold()
+                if epsg_ok is not None:
+                    self._by_id.setdefault(key, epsg_ok)
+                if self.has_water:
+                    self._remember_water(key, water)
         log(f"  EPSG atribuido indexado para {len(self._by_id)} id(s) de tile.")
+        if self.has_water:
+            numeric = sum(v is not None for v in self._water.values())
+            log(
+                f"  water_percent indexado para {len(self._water)} id(s); "
+                f"{numeric} com numero. Id repetido fica com o maior valor."
+            )
+
+    def _remember_water(self, key: str, value: float | None) -> None:
+        if key not in self._water:
+            self._water[key] = value
+            return
+        previous = self._water[key]
+        if value is None:
+            return
+        if previous is None or value > previous:
+            self._water[key] = value
 
     def lookup_filename(self, filename: str) -> int | None:
         for candidate in tile_id_candidates_from_saida(filename, tile_key_from_filename(filename)):
@@ -759,6 +821,18 @@ class AssignedEpsgIndex:
             if hit is not None:
                 return hit
         return None
+
+    def lookup_water(self, *names: str) -> tuple[bool, float | None]:
+        """(found, percent). found is False when no articulation id matched."""
+        for name in names:
+            text = (name or "").strip()
+            if not text:
+                continue
+            for candidate in tile_id_candidates_from_saida(text, tile_key_from_filename(text)):
+                key = candidate.casefold()
+                if key in self._water:
+                    return True, self._water[key]
+        return False, None
 
 
 class SpBounds:
@@ -1053,8 +1127,12 @@ def filter_rasters_to_sp(
     rgb: bool,
     force: bool,
     assigned_index: AssignedEpsgIndex | None = None,
+    outside_later: bool = True,
 ) -> tuple[list[RasterHit], list[RasterHit], list[dict[str, str]]]:
-    """Split rasters into inside-SP, outside-SP (still fusible later), and other drops.
+    """Split rasters into inside-SP, outside-SP, and other drops.
+
+    Outside tiles stay available for a later queue when ``outside_later`` is
+    true. With ``--inside-sp`` the caller records them and does not pair them.
 
     Results already stored in ``cache`` are reused. Only a new file, a file
     whose size changed, or ``force=True`` opens the TIFF header.
@@ -1120,12 +1198,79 @@ def filter_rasters_to_sp(
         )
         row["crs"] = saved.get("crs") or ""
         dropped.append(row)
+    outside_note = (
+        "serao fundidos depois que SP acabar"
+        if outside_later
+        else "INSIDE_SP ligado: nao entram na fusao"
+    )
     log(
-        f"  {label}: {len(kept)} dentro de SP, {outside} fora "
-        f"(serao fundidos depois que SP acabar), "
+        f"  {label}: {len(kept)} dentro de SP, {outside} fora ({outside_note}), "
         f"{unknown} sem localizacao (ignorados)."
     )
     return kept, fora, dropped
+
+
+def _rows_for_outside_skipped(
+    hits: list[RasterHit],
+    cache: dict[str, dict[str, str]],
+    *,
+    rgb: bool,
+) -> list[dict[str, str]]:
+    """Registry rows for outside-SP rasters left out when --inside-sp is on."""
+    rows: list[dict[str, str]] = []
+    for hit in hits:
+        saved = cache.get(hit.path.casefold()) or {}
+        detail = (saved.get("detalhe") or "Retangulo fora de Sao Paulo.").strip()
+        detail = f"{detail} INSIDE_SP ligado: nao entra na fusao.".strip()
+        row = _row_for_leftover(
+            hit,
+            kind="fora_de_sp",
+            status="fora_de_sp",
+            detail=detail,
+            rgb=rgb,
+            cenario="",
+            tipo="",
+        )
+        row["crs"] = saved.get("crs") or ""
+        rows.append(row)
+    return rows
+
+
+def _water_block_reason(row: dict[str, str], index: AssignedEpsgIndex, max_water: float) -> str | None:
+    """None means the pair stays in the fusion queue."""
+    found, value = index.lookup_water(
+        row.get("tile_key") or "",
+        row.get("rgb_nome") or "",
+        row.get("ir_nome") or "",
+        row.get("saida_nome") or "",
+    )
+    if not found or value is None:
+        return "water_percent ausente na articulacao (id nao encontrado ou sem valor)."
+    if value >= max_water:
+        return f"water_percent={_fmt_num(value)} >= {_fmt_num(max_water)}."
+    return None
+
+
+def _split_pairs_by_water(
+    pairs: list[dict[str, str]],
+    index: AssignedEpsgIndex,
+    max_water: float,
+    out_dir: Path,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    kept: list[dict[str, str]] = []
+    blocked: list[dict[str, str]] = []
+    for row in pairs:
+        reason = _water_block_reason(row, index, max_water)
+        if reason is None:
+            kept.append(row)
+            continue
+        if row.get("saida_nome") and finished_output(out_dir, row["saida_nome"]) is not None:
+            reason = f"{reason} GeoTIFF ja existente fica no disco."
+        row["status"] = "agua"
+        row["tipo_registro"] = "agua"
+        row["detalhe"] = reason
+        blocked.append(row)
+    return kept, blocked
 
 
 def _index_by_filename(
@@ -1517,6 +1662,9 @@ def compose_note(row: dict[str, str], out_dir: Path) -> str:
     if status == "sem_localizacao":
         nome = row["rgb_nome"] or row["ir_nome"] or row["tile_key"]
         return f"Ignorado, sem localizacao: '{nome}'. {row['detalhe']}".strip()
+    if status == "agua":
+        nome = row["rgb_nome"] or row["ir_nome"] or row["tile_key"]
+        return f"Ignorado pela agua: '{nome}'. {row['detalhe']}".strip()
     return row["detalhe"]
 
 
@@ -1986,6 +2134,7 @@ _STATUS_ORDER = {
     "duplicata_ignorada": 8,
     "fora_de_sp": 9,
     "sem_localizacao": 10,
+    "agua": 11,
 }
 
 _PRESERVE_FROM_PREVIOUS = (
@@ -2184,6 +2333,11 @@ def summarize(rows: list[dict[str, str]], *, rgb_dir: Path, ir_dir: Path, out_di
             "sem_localizacao",
             sum(1 for row in rows if row.get("status") == "sem_localizacao"),
             "Rasters sem CRS ou sem retangulo legivel. Foram ignorados porque nao deu para compara-los com SP.",
+        ),
+        metric(
+            "agua",
+            sum(1 for row in rows if row.get("status") == "agua"),
+            "Pares fora da fusao porque water_percent esta ausente ou nao e menor que o limite. GeoTIFF antigo nao e apagado.",
         ),
         metric(
             "gravados_nesta_execucao",
@@ -3410,6 +3564,13 @@ def build_overviews_for_finished(
 # CLI
 # -----------------------------------------------------------------------------
 
+def _float_ou_vazio(value: str):
+    texto = str(value).strip()
+    if texto == "":
+        return None
+    return float(texto)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -3445,6 +3606,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-cobertura",
         action="store_true",
         help="Nao grava nem atualiza o GeoPackage de cobertura na pasta de saida.",
+    )
+    parser.add_argument(
+        "--inside-sp",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "So funde rasters dentro de Sao Paulo. "
+            "--no-inside-sp tambem funde os de fora, depois dos de dentro."
+        ),
+    )
+    parser.add_argument(
+        "--max-water-percent",
+        type=_float_ou_vazio,
+        default=None,
+        help=(
+            "So funde tiles com water_percent da articulacao menor que este valor. "
+            "Vazio ou omitido: ignora a coluna. Valor ausente nao entra na fusao."
+        ),
     )
     parser.add_argument(
         "--force-sp",
@@ -3525,6 +3704,14 @@ def _print_banner(args: argparse.Namespace, run_id: str, gdal_threads: int) -> N
     log(f"IR      -> {args.ir}")
     log(f"Saida   -> {args.out}")
     log(f"Limite SP -> {args.sp_bounds}")
+    if args.inside_sp:
+        log("INSIDE_SP -> ligado. So rasters dentro de Sao Paulo entram na fusao.")
+    else:
+        log("INSIDE_SP -> desligado. Fora de SP entra na fila depois dos de dentro.")
+    if args.max_water_percent is None:
+        log("Agua -> sem limite (water_percent ignorado).")
+    else:
+        log(f"Agua -> water_percent < {_fmt_num(args.max_water_percent)} na articulacao.")
     if FORCE_SP_VISTORIA or args.force_sp:
         log("Vistoria SP -> FORCADA. Todos os TIFF serao comparados de novo.")
     else:
@@ -3647,6 +3834,7 @@ def _print_scenario_audit(
     anomalias = sum(1 for row in rows if row.get("status") == "anomalia" or row.get("tipo_registro") == "anomalia")
     fora = sum(1 for row in rows if row.get("status") == "fora_de_sp")
     sem_loc = sum(1 for row in rows if row.get("status") == "sem_localizacao")
+    agua = sum(1 for row in rows if row.get("status") == "agua")
     conflitos = sum(1 for row in rows if row.get("status") == "conflito_saida")
     duplicatas = sum(1 for row in rows if row.get("tipo_registro") == "duplicata_ignorada")
     cen5 = sum(1 for row in rows if row.get("cenario") == "5")
@@ -3678,8 +3866,9 @@ def _print_scenario_audit(
     log(f"    RGB sem IR:                        {rgb_sem}")
     log(f"    IR sem RGB:                        {ir_sem}")
     log(f"    anomalias:                         {anomalias}")
-    log(f"    fora de Sao Paulo (fila depois):   {fora}")
+    log(f"    fora de Sao Paulo:                 {fora}")
     log(f"    sem localizacao (sem CRS/bounds):  {sem_loc}")
+    log(f"    agua (water_percent):              {agua}")
     log(f"    conflitos de nome de saida:        {conflitos}")
     log(f"    duplicatas ignoradas:              {duplicatas}")
     log(
@@ -3690,7 +3879,7 @@ def _print_scenario_audit(
     log(f"  Linhas totais no registro:           {len(rows)}")
     log(
         f"  Conferencia registro:                "
-        f"{len(pairs) + rgb_sem + ir_sem + anomalias + fora + sem_loc + conflitos + duplicatas} "
+        f"{len(pairs) + rgb_sem + ir_sem + anomalias + fora + sem_loc + agua + conflitos + duplicatas} "
         f"(pares + residual + filtros)"
     )
     log("-" * 78)
@@ -3739,8 +3928,9 @@ def _print_leftovers(rows: list[dict[str, str]]) -> None:
         "anomalia": "Anomalias (cenario 5)",
         "duplicata_ignorada": "Duplicatas ignoradas",
         "conflito_saida": "Conflitos de nome de saida",
-        "fora_de_sp": "Fora de Sao Paulo (nao pareados; pares fora entram depois de SP)",
+        "fora_de_sp": "Fora de Sao Paulo (INSIDE_SP: nao entram na fusao)",
         "sem_localizacao": "Sem CRS ou retangulo (ignorados)",
+        "agua": "Agua acima do limite ou sem water_percent (nao fundidos)",
     }
     for kind, title in groups.items():
         items = [row for row in rows if row["tipo_registro"] == kind]
@@ -4067,6 +4257,12 @@ def main(argv: list[str] | None = None) -> int:
                 f"AVISO: nao carreguei EPSG por tile da articulacao ({args.articulacao}): "
                 f"{type(exc).__name__}: {exc}. Tiles com CRS fora de 31982/31983 continuam sem_localizacao."
             )
+        if args.max_water_percent is not None and (assigned_index is None or not assigned_index.has_water):
+            log(
+                "ABORTADO: --max-water-percent precisa da coluna water_percent "
+                f"na articulacao ({args.articulacao})."
+            )
+            return 2
 
         need_sp = sp_vistoria_has_new_files(
             rgb_all, sp_cache, force_sp, can_assign_epsg=assigned_index is not None
@@ -4097,6 +4293,7 @@ def main(argv: list[str] | None = None) -> int:
             rgb=True,
             force=force_sp,
             assigned_index=assigned_index,
+            outside_later=not args.inside_sp,
         )
         ir_hits, ir_fora, ir_outside = filter_rasters_to_sp(
             ir_all,
@@ -4106,10 +4303,23 @@ def main(argv: list[str] | None = None) -> int:
             rgb=False,
             force=force_sp,
             assigned_index=assigned_index,
+            outside_later=not args.inside_sp,
         )
         save_sp_vistoria(vistoria_path, sp_cache, rgb_all + ir_all)
+        fora_rows: list[dict[str, str]] = []
+        if args.inside_sp:
+            fora_rows = _rows_for_outside_skipped(rgb_fora, sp_cache, rgb=True) + _rows_for_outside_skipped(
+                ir_fora, sp_cache, rgb=False
+            )
+            if rgb_fora or ir_fora:
+                log(
+                    f"INSIDE_SP: {len(rgb_fora)} RGB e {len(ir_fora)} IR fora de SP "
+                    "nao entram na fusao."
+                )
+            rgb_fora = []
+            ir_fora = []
         if (not rgb_hits and not rgb_fora) or (not ir_hits and not ir_fora):
-            dropped = rgb_outside + ir_outside
+            dropped = rgb_outside + ir_outside + fora_rows
             for row in dropped:
                 row["run_id_desta_execucao"] = run_id
                 row["notas"] = compose_note(row, out_dir)
@@ -4131,6 +4341,22 @@ def main(argv: list[str] | None = None) -> int:
                 f"Pares fora de SP: {len(pairing_fora.pairs)} "
                 "(entram na fila so depois de todos os pares dentro de SP desta execucao)."
             )
+        agua_rows: list[dict[str, str]] = []
+        if args.max_water_percent is not None and assigned_index is not None:
+            kept_sp, blocked_sp = _split_pairs_by_water(
+                pairing_sp.pairs, assigned_index, args.max_water_percent, out_dir
+            )
+            kept_fora, blocked_fora = _split_pairs_by_water(
+                pairing_fora.pairs, assigned_index, args.max_water_percent, out_dir
+            )
+            pairing_sp.pairs = kept_sp
+            pairing_fora.pairs = kept_fora
+            agua_rows = blocked_sp + blocked_fora
+            log(
+                f"Agua: water_percent < {_fmt_num(args.max_water_percent)} -> "
+                f"{len(kept_sp) + len(kept_fora)} par(es) entram | "
+                f"{len(agua_rows)} fora (acima, igual ou sem valor)."
+            )
         pairing_pairs = pairing_sp.pairs + pairing_fora.pairs
         previous = load_previous_registry(out_dir / REGISTRY_NAME)
         if previous:
@@ -4143,6 +4369,8 @@ def main(argv: list[str] | None = None) -> int:
             + pairing_fora.all_rows()
             + rgb_outside
             + ir_outside
+            + fora_rows
+            + agua_rows
         )
         for row in all_rows:
             if row["saida_nome"]:
