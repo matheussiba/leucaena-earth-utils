@@ -151,7 +151,7 @@ COBERTURA_LAYER = "cobertura"
 
 COMPRESS = "DEFLATE"
 BLOCK = 512
-VERSION = "1.14.0"
+VERSION = "1.14.1"
 
 # External .ovr after all RGBNIR tiles exist: 5 levels around full-image view
 # (2 finer e.g. 16/32 + whole ~512px factor + 2 coarser).
@@ -756,7 +756,7 @@ def _fmt_num(value: float) -> str:
 
 
 class AssignedEpsgIndex:
-    """Map tile ids (NOMENC_*) -> EPSG 31982/31983 and water_percent."""
+    """Map tile ids (NOMENC_*) -> EPSG 31982/31983 from the articulacao GPKG."""
 
     def __init__(self, path: Path, layer: str = DEFAULT_ARTIC_LAYER):
         import geopandas as gpd
@@ -764,8 +764,6 @@ class AssignedEpsgIndex:
         self.path = path
         self.layer = layer
         self._by_id: dict[str, int] = {}
-        self._water: dict[str, float | None] = {}
-        self.has_water = False
         if not path.is_file():
             raise FileNotFoundError(f"Articulacao para EPSG atribuido nao encontrada: {path}")
         log(f"Lendo EPSG por tile na articulacao: {path} | layer={layer}")
@@ -774,38 +772,90 @@ class AssignedEpsgIndex:
             raise ValueError(
                 f"A articulacao {path} nao tem a coluna 'epsg' (31982/31983 por tile)."
             )
-        water_col = next((col for col in artic.columns if str(col).casefold() == "water_percent"), None)
-        self.has_water = water_col is not None
         for _, row in artic.iterrows():
-            epsg_ok: int | None = None
             try:
                 epsg = int(float(str(row.get("epsg")).strip()))
             except (TypeError, ValueError):
-                epsg = 0
-            if epsg in (31982, 31983):
-                epsg_ok = epsg
-            water = _water_percent_valor(row.get(water_col)) if water_col is not None else None
+                continue
+            if epsg not in (31982, 31983):
+                continue
             for col in _AUTO_ID_COLUMNS:
                 value = row.get(col)
                 if value is None or (isinstance(value, float) and value != value):
                     continue
                 text = str(value).strip()
+                if text:
+                    self._by_id.setdefault(text.casefold(), epsg)
+        log(f"  EPSG atribuido indexado para {len(self._by_id)} id(s) de tile.")
+
+    def lookup_filename(self, filename: str) -> int | None:
+        for candidate in tile_id_candidates_from_saida(filename, tile_key_from_filename(filename)):
+            hit = self._by_id.get(candidate.casefold())
+            if hit is not None:
+                return hit
+        return None
+
+
+class WaterPercentIndex:
+    """Attribute-only index of water_percent keyed by NOMENC ids.
+
+    Loaded only when ``--max-water-percent`` is set. Skips geometry so the
+    filter stays cheap next to the old EPSG index.
+    """
+
+    def __init__(self, path: Path, layer: str = DEFAULT_ARTIC_LAYER):
+        self.path = path
+        self.layer = layer
+        self._water: dict[str, float | None] = {}
+        if not path.is_file():
+            raise FileNotFoundError(f"Articulacao para water_percent nao encontrada: {path}")
+        log(f"Lendo water_percent na articulacao (sem geometria): {path} | layer={layer}")
+        wanted = (*_AUTO_ID_COLUMNS, "water_percent")
+        artic = self._read_attrs(path, layer, wanted)
+        water_col = next((col for col in artic.columns if str(col).casefold() == "water_percent"), None)
+        if water_col is None:
+            raise ValueError(f"A articulacao {path} nao tem a coluna 'water_percent'.")
+        id_cols = [col for col in _AUTO_ID_COLUMNS if col in artic.columns]
+        if not id_cols:
+            raise ValueError(f"A articulacao {path} nao tem colunas NOMENC_* para casar water_percent.")
+        waters = [_water_percent_valor(v) for v in artic[water_col].tolist()]
+        for col in id_cols:
+            for value, water in zip(artic[col].tolist(), waters):
+                if value is None or (isinstance(value, float) and value != value):
+                    continue
+                text = str(value).strip()
                 if not text:
                     continue
-                key = text.casefold()
-                if epsg_ok is not None:
-                    self._by_id.setdefault(key, epsg_ok)
-                if self.has_water:
-                    self._remember_water(key, water)
-        log(f"  EPSG atribuido indexado para {len(self._by_id)} id(s) de tile.")
-        if self.has_water:
-            numeric = sum(v is not None for v in self._water.values())
-            log(
-                f"  water_percent indexado para {len(self._water)} id(s); "
-                f"{numeric} com numero. Id repetido fica com o maior valor."
-            )
+                self._remember(text.casefold(), water)
+        numeric = sum(v is not None for v in self._water.values())
+        log(
+            f"  water_percent indexado para {len(self._water)} id(s); "
+            f"{numeric} com numero. Id repetido fica com o maior valor."
+        )
 
-    def _remember_water(self, key: str, value: float | None) -> None:
+    @staticmethod
+    def _read_attrs(path: Path, layer: str, columns: tuple[str, ...]):
+        try:
+            import pyogrio
+
+            info = pyogrio.read_info(path, layer=layer)
+            available = {str(name) for name in (info.get("fields") or [])}
+            use_cols = [col for col in columns if col in available]
+            return pyogrio.read_dataframe(
+                path,
+                layer=layer,
+                columns=use_cols or None,
+                read_geometry=False,
+            )
+        except Exception:
+            import geopandas as gpd
+
+            try:
+                return gpd.read_file(path, layer=layer, ignore_geometry=True)
+            except TypeError:
+                return gpd.read_file(path, layer=layer)
+
+    def _remember(self, key: str, value: float | None) -> None:
         if key not in self._water:
             self._water[key] = value
             return
@@ -815,23 +865,25 @@ class AssignedEpsgIndex:
         if previous is None or value > previous:
             self._water[key] = value
 
-    def lookup_filename(self, filename: str) -> int | None:
-        for candidate in tile_id_candidates_from_saida(filename, tile_key_from_filename(filename)):
-            hit = self._by_id.get(candidate.casefold())
-            if hit is not None:
-                return hit
-        return None
-
-    def lookup_water(self, *names: str) -> tuple[bool, float | None]:
-        """(found, percent). found is False when no articulation id matched."""
+    def lookup(self, *names: str) -> tuple[bool, float | None]:
+        """(found, percent). Prefer the bare tile_key before decorated filenames."""
+        seen: set[str] = set()
         for name in names:
             text = (name or "").strip()
             if not text:
                 continue
-            for candidate in tile_id_candidates_from_saida(text, tile_key_from_filename(text)):
-                key = candidate.casefold()
+            key = text.casefold()
+            if key not in seen:
+                seen.add(key)
                 if key in self._water:
                     return True, self._water[key]
+            for candidate in tile_id_candidates_from_saida(text, tile_key_from_filename(text)):
+                cand = candidate.casefold()
+                if cand in seen:
+                    continue
+                seen.add(cand)
+                if cand in self._water:
+                    return True, self._water[cand]
         return False, None
 
 
@@ -1236,13 +1288,13 @@ def _rows_for_outside_skipped(
     return rows
 
 
-def _water_block_reason(row: dict[str, str], index: AssignedEpsgIndex, max_water: float) -> str | None:
+def _water_block_reason(row: dict[str, str], index: WaterPercentIndex, max_water: float) -> str | None:
     """None means the pair stays in the fusion queue."""
-    found, value = index.lookup_water(
+    found, value = index.lookup(
         row.get("tile_key") or "",
+        row.get("saida_nome") or "",
         row.get("rgb_nome") or "",
         row.get("ir_nome") or "",
-        row.get("saida_nome") or "",
     )
     if not found or value is None:
         return "water_percent ausente na articulacao (id nao encontrado ou sem valor)."
@@ -1253,9 +1305,8 @@ def _water_block_reason(row: dict[str, str], index: AssignedEpsgIndex, max_water
 
 def _split_pairs_by_water(
     pairs: list[dict[str, str]],
-    index: AssignedEpsgIndex,
+    index: WaterPercentIndex,
     max_water: float,
-    out_dir: Path,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     kept: list[dict[str, str]] = []
     blocked: list[dict[str, str]] = []
@@ -1264,13 +1315,26 @@ def _split_pairs_by_water(
         if reason is None:
             kept.append(row)
             continue
-        if row.get("saida_nome") and finished_output(out_dir, row["saida_nome"]) is not None:
-            reason = f"{reason} GeoTIFF ja existente fica no disco."
         row["status"] = "agua"
         row["tipo_registro"] = "agua"
-        row["detalhe"] = reason
+        row["detalhe"] = f"{reason} GeoTIFF que ja existir fica no disco."
         blocked.append(row)
     return kept, blocked
+
+
+def _fmt_progress_pair(
+    session_done: int,
+    session_total: int,
+    overall_done: int,
+    overall_total: int,
+) -> str:
+    """Dual counter: this run and overall destination progress."""
+    session_pct = (100.0 * session_done / session_total) if session_total else 100.0
+    overall_pct = (100.0 * overall_done / overall_total) if overall_total else 100.0
+    return (
+        f"{session_done}/{session_total} ({session_pct:.1f}%) nesta execucao | "
+        f"{overall_done}/{overall_total} ({overall_pct:.1f}%) no destino"
+    )
 
 
 def _index_by_filename(
@@ -2805,7 +2869,6 @@ class RunProgress:
                 self.avg_saida_bytes = blended
 
     def log_snapshot(self, *, position: int, session_done: int, session_total: int, elapsed: float) -> None:
-        pct = (100.0 * position / self.grand_total) if self.grand_total else 100.0
         remaining_session = max(session_total - session_done, 0)
         remaining_overall = max(self.grand_total - position, 0)
 
@@ -2843,9 +2906,9 @@ class RunProgress:
             free_now = self.free_bytes_start
 
         log(
-            f"Progresso geral {position}/{self.grand_total} ({pct:.2f}%) | "
-            f"nesta execucao {session_done}/{session_total} | "
-            f"ETA restante ~ {eta_txt} | decorrido {fmt_duration(elapsed)}"
+            f"Andamento {_fmt_progress_pair(session_done, session_total, position, self.grand_total)} | "
+            f"faltam nesta execucao {remaining_session} | ETA ~ {eta_txt} | "
+            f"decorrido {fmt_duration(elapsed)}"
         )
         log(
             f"Disco {self.out_dir.drive or self.out_dir}: "
@@ -3894,11 +3957,17 @@ def _print_scenario_audit(
 def _print_pair_plan(pairs: list[dict[str, str]], queue: list[dict[str, str]], skipped: list[dict[str, str]]) -> None:
     total = len(pairs)
     done = len(skipped)
-    log(f"Ja prontos em disco (serao pulados): {done}")
-    log(f"Ainda faltam gravar nesta execucao: {len(queue)}")
+    session_total = len(queue)
+    log(f"Ja prontos no destino: {done}/{total or 0}")
+    log(f"Faltam nesta execucao: {session_total}")
     if total:
-        proximo = done + 1 if queue else total
-        log(f"Andamento geral: {done}/{total} ja processados. O proximo entra como {proximo}/{total}.")
+        if session_total:
+            log(
+                f"Andamento agora: {_fmt_progress_pair(0, session_total, done, total)}. "
+                f"O primeiro tile desta fila vira {_fmt_progress_pair(1, session_total, done + 1, total)}."
+            )
+        else:
+            log(f"Andamento agora: {_fmt_progress_pair(0, 1, done, total)} (fila vazia).")
     n_dir = sum(1 for row in queue if row.get("_fila_alinhamento") == _TIPO_JUNCAO_DIRETOS)
     n_res = sum(1 for row in queue if row.get("_fila_alinhamento") == _TIPO_JUNCAO_RESAMPLED)
     n_unk = sum(1 for row in queue if row.get("_fila_alinhamento") == "desconhecido")
@@ -3913,8 +3982,9 @@ def _print_pair_plan(pairs: list[dict[str, str]], queue: list[dict[str, str]], s
     for offset, row in enumerate(preview_queue, 1):
         pos = done + offset
         tag = row.get("_fila_alinhamento") or "?"
+        dual = _fmt_progress_pair(offset, session_total, pos, total)
         log(
-            f"  FILA  [{pos}/{total}] ({tag}) {row['saida_nome']}  <=  "
+            f"  FILA  [{dual}] ({tag}) {row['saida_nome']}  <=  "
             f"RGB {row['rgb_nome']}  +  IR {row['ir_nome']}"
         )
     if len(queue) > len(preview_queue):
@@ -4006,11 +4076,11 @@ def _run_queue(
             )
         else:
             eta_txt = fmt_duration((elapsed / done) * (total - done)) if done else "calculando"
-            pct = (100.0 * position / grand_total) if grand_total else 100.0
             log(
-                f"Progresso {position}/{grand_total} ({pct:.2f}%) | nesta execucao {done}/{total} | "
+                f"Andamento {_fmt_progress_pair(done, total, position, grand_total)} | "
                 f"gravados {written} | falhas {failed} | "
-                f"restam na fila {total - done} | ETA {eta_txt} | decorrido {fmt_duration(elapsed)}"
+                f"faltam nesta execucao {total - done} | ETA {eta_txt} | "
+                f"decorrido {fmt_duration(elapsed)}"
             )
         log(f"CSV atualizado: {out_dir / SUMMARY_NAME}")
         if grade_dirty and grade_cache is not None and grade_cache_path is not None and done % 25 == 0:
@@ -4026,7 +4096,8 @@ def _run_queue(
     if workers == 1:
         for index, row in enumerate(queue, 1):
             position = already_done + index
-            prefix = f"[{position}/{grand_total}] {row['saida_nome']}"
+            dual = _fmt_progress_pair(index, total, position, grand_total)
+            prefix = f"[{dual}] {row['saida_nome']}"
             row["status"] = "pendente"
             row["inicio_utc"] = utc_now()
             row["notas"] = ""
@@ -4067,7 +4138,8 @@ def _run_queue(
         row["notas"] = ""
         position = already_done + index
         positions[id(row)] = position
-        prefix = f"[{position}/{grand_total}] {row['saida_nome']}"
+        dual = _fmt_progress_pair(index, total, position, grand_total)
+        prefix = f"[{dual}] {row['saida_nome']}"
         jobs.append(
             (
                 row,
@@ -4123,10 +4195,13 @@ def _print_final(rows: list[dict[str, str]], out_dir: Path, started: float) -> N
     summary_pairs = [row for row in rows if row["tipo_registro"] == "par"]
     ready = sum(1 for row in summary_pairs if row["status"] in {"ok", "pulado_ja_existe"})
     missing = sum(1 for row in summary_pairs if row["status"] in {"pendente", "falha", "interrompido"})
+    total = len(summary_pairs)
     log("=" * 78)
     log("FIM DESTA EXECUCAO")
-    log(f"Pares prontos no disco: {ready}/{len(summary_pairs) or 0}")
-    log(f"Ainda faltam gravar:   {missing}")
+    log(f"Pares prontos no destino: {ready}/{total or 0}")
+    log(f"Ainda faltam gravar:      {missing}")
+    if total:
+        log(f"Andamento final: {_fmt_progress_pair(max(total - missing, 0), total, ready, total)}")
     _print_scenario_audit(rows)
     log(f"Duracao desta execucao: {fmt_duration(time.time() - started)}")
     log(f"Resumo (abra no Excel): {out_dir / SUMMARY_NAME}")
@@ -4257,12 +4332,17 @@ def main(argv: list[str] | None = None) -> int:
                 f"AVISO: nao carreguei EPSG por tile da articulacao ({args.articulacao}): "
                 f"{type(exc).__name__}: {exc}. Tiles com CRS fora de 31982/31983 continuam sem_localizacao."
             )
-        if args.max_water_percent is not None and (assigned_index is None or not assigned_index.has_water):
-            log(
-                "ABORTADO: --max-water-percent precisa da coluna water_percent "
-                f"na articulacao ({args.articulacao})."
-            )
-            return 2
+
+        water_index: WaterPercentIndex | None = None
+        if args.max_water_percent is not None:
+            try:
+                water_index = WaterPercentIndex(Path(args.articulacao), args.articulacao_layer)
+            except Exception as exc:  # noqa: BLE001
+                log(
+                    "ABORTADO: --max-water-percent precisa da coluna water_percent "
+                    f"na articulacao ({args.articulacao}): {type(exc).__name__}: {exc}"
+                )
+                return 2
 
         need_sp = sp_vistoria_has_new_files(
             rgb_all, sp_cache, force_sp, can_assign_epsg=assigned_index is not None
@@ -4342,12 +4422,12 @@ def main(argv: list[str] | None = None) -> int:
                 "(entram na fila so depois de todos os pares dentro de SP desta execucao)."
             )
         agua_rows: list[dict[str, str]] = []
-        if args.max_water_percent is not None and assigned_index is not None:
+        if args.max_water_percent is not None and water_index is not None:
             kept_sp, blocked_sp = _split_pairs_by_water(
-                pairing_sp.pairs, assigned_index, args.max_water_percent, out_dir
+                pairing_sp.pairs, water_index, args.max_water_percent
             )
             kept_fora, blocked_fora = _split_pairs_by_water(
-                pairing_fora.pairs, assigned_index, args.max_water_percent, out_dir
+                pairing_fora.pairs, water_index, args.max_water_percent
             )
             pairing_sp.pairs = kept_sp
             pairing_fora.pairs = kept_fora
@@ -4424,7 +4504,7 @@ def main(argv: list[str] | None = None) -> int:
 
         ready_now = len(skipped)
         total_pairs = len(pairing_pairs)
-        pct_now = (100.0 * ready_now / total_pairs) if total_pairs else 100.0
+        session_total = len(queue)
         _print_scenario_audit(
             all_rows,
             rgb_all_count=len(rgb_all),
@@ -4433,9 +4513,19 @@ def main(argv: list[str] | None = None) -> int:
             queue=queue,
         )
         log(
-            f"Andamento ja em disco: {ready_now}/{total_pairs} ({pct_now:.2f}%). "
-            "ETA e disco serao recalculados a cada tile gravado."
+            f"Destino ja pronto: {ready_now}/{total_pairs or 0}. "
+            f"Faltam nesta execucao: {session_total}."
         )
+        if total_pairs:
+            log(
+                "Andamento de partida: "
+                + (
+                    _fmt_progress_pair(0, session_total, ready_now, total_pairs)
+                    if session_total
+                    else _fmt_progress_pair(0, 1, ready_now, total_pairs)
+                )
+                + ". ETA e disco serao recalculados a cada tile gravado."
+            )
         _print_pair_plan(pairing_pairs, queue, skipped)
         _print_leftovers(all_rows)
         publish(all_rows, out_dir=out_dir, rgb_dir=rgb_dir, ir_dir=ir_dir, run_id=run_id)
@@ -4467,16 +4557,15 @@ def main(argv: list[str] | None = None) -> int:
             _print_final(all_rows, out_dir, started)
             return 0
 
-        proximo = len(skipped) + 1
         n_dir = sum(1 for row in queue if row.get("_fila_alinhamento") == _TIPO_JUNCAO_DIRETOS)
         n_res = sum(1 for row in queue if row.get("_fila_alinhamento") == _TIPO_JUNCAO_RESAMPLED)
         n_fora_q = sum(1 for row in queue if str(row.get("_fora_de_sp") or "").strip() in {"1", "true", "True"})
         log(
-            f"Comecando a gravar {len(queue)} tile(s) "
-            f"(direto={n_dir}, resampled/outros={len(queue) - n_dir}; resampled na fila={n_res}; "
+            f"Comecando a gravar {session_total} tile(s) "
+            f"(direto={n_dir}, resampled/outros={session_total - n_dir}; resampled na fila={n_res}; "
             f"fora_de_sp na fila={n_fora_q}). "
-            f"Contador: {proximo}/{len(pairing_pairs)} ({pct_now:.2f}% ja pronto) "
-            f"({len(skipped)} ja estavam em disco e NAO serao refeitos)."
+            f"Primeiro tile: {_fmt_progress_pair(1, session_total, ready_now + 1, total_pairs)}. "
+            f"{ready_now} ja estavam em disco e NAO serao refeitos."
         )
         outcome = _run_queue(
             queue,
