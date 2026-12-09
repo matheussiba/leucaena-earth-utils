@@ -13,6 +13,10 @@ REM  INSIDE_SP=false -> tambem funde fora de SP, depois dos de dentro.
 REM
 REM  MAX_WATER_PERCENT=40 -> so tiles com water_percent menor que 40.
 REM  Vazio (set "MAX_WATER_PERCENT=") = ignora a coluna.
+REM  MAX_AGRI_PERCENT=90 -> so tiles com agri_percent menor que 90.
+REM  Vazio (set "MAX_AGRI_PERCENT=") = ignora a coluna.
+REM  MIN_SP_PERCENT=60 -> so tiles com sp_percent maior que 60.
+REM  Deixe vazio enquanto a coluna sp_percent ainda nao existir no GPKG.
 REM =====================================================================
 
 REM >>> true = so dentro de SP. false = tambem fora de SP (depois).
@@ -21,6 +25,14 @@ set "INSIDE_SP=true"
 REM >>> So grids com water_percent menor que este numero.
 REM >>> Vazio (set "MAX_WATER_PERCENT=") = ignora a coluna e pega qualquer agua.
 set "MAX_WATER_PERCENT=40"
+
+REM >>> So grids com agri_percent menor que este numero.
+REM >>> Vazio (set "MAX_AGRI_PERCENT=") = ignora a coluna.
+set "MAX_AGRI_PERCENT=90"
+
+REM >>> So grids com mais que esta porcentagem dentro de SP.
+REM >>> Ex.: 60 aceita sp_percent > 60; 60 exato fica de fora.
+set "MIN_SP_PERCENT="
 
 set "PYTHONUNBUFFERED=1"
 set "PYTHONIOENCODING=utf-8"
@@ -52,6 +64,16 @@ if "%MAX_WATER_PERCENT%"=="" (
 ) else (
   echo  Agua    : water_percent ^< %MAX_WATER_PERCENT%
 )
+if "%MAX_AGRI_PERCENT%"=="" (
+  echo  Agro    : sem limite
+) else (
+  echo  Agro    : agri_percent ^< %MAX_AGRI_PERCENT%
+)
+if "%MIN_SP_PERCENT%"=="" (
+  echo  %% SP    : sem limite
+) else (
+  echo  %% SP    : sp_percent ^> %MIN_SP_PERCENT%
+)
 echo ============================================================
 echo.
 
@@ -74,13 +96,17 @@ if /I "%INSIDE_SP%"=="0" set "INSIDE_ARG=--no-inside-sp"
 if /I "%INSIDE_SP%"=="no" set "INSIDE_ARG=--no-inside-sp"
 if /I "%INSIDE_SP%"=="nao" set "INSIDE_ARG=--no-inside-sp"
 set "WATER_ARG="
+set "AGRI_ARG="
+set "SP_PERCENT_ARG="
 if not "%MAX_WATER_PERCENT%"=="" set WATER_ARG=--max-water-percent %MAX_WATER_PERCENT%
+if not "%MAX_AGRI_PERCENT%"=="" set AGRI_ARG=--max-agri-percent %MAX_AGRI_PERCENT%
+if not "%MIN_SP_PERCENT%"=="" set SP_PERCENT_ARG=--min-sp-percent %MIN_SP_PERCENT%
 
 echo Usando: %PY%
 echo Argumentos extras: %*
 echo.
 
-%PY% -u "%~dp0build_rgbnir_from_rgb_ir.py" %INSIDE_ARG% %WATER_ARG% %*
+%PY% -u "%~dp0build_rgbnir_from_rgb_ir.py" %INSIDE_ARG% %SP_PERCENT_ARG% %WATER_ARG% %AGRI_ARG% %*
 set "RC=%ERRORLEVEL%"
 
 echo.

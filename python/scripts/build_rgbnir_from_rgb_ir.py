@@ -79,7 +79,11 @@ by its header bounds, not by its pixels. That result is stored in
 ``water_percent`` is lower than 40. A missing value, or an id that is not in
 the articulation, stays out of the fusion. Omit the flag to ignore the column.
 When the same id is shared by several cells, the highest ``water_percent``
-wins. The sample ``.bat`` sets this to 40.
+wins. ``--max-agri-percent 90`` applies the same strict rule to
+``agri_percent``: only values lower than 90 are fused. The sample ``.bat``
+sets water to 40 and agriculture to 90. ``--min-sp-percent 60`` keeps only
+tiles with more than 60 percent of their area inside Sao Paulo; exactly 60
+is excluded. Omit that flag while the ``sp_percent`` field is unavailable.
 
 When every pair is already on disk (or the queue finishes with nothing left),
 the script builds external ``.tif.ovr`` pyramids with 5 levels around the
@@ -94,6 +98,7 @@ from __future__ import annotations
 import argparse
 import csv
 import ctypes
+import math
 import os
 import re
 import shutil
@@ -151,7 +156,7 @@ COBERTURA_LAYER = "cobertura"
 
 COMPRESS = "DEFLATE"
 BLOCK = 512
-VERSION = "1.14.1"
+VERSION = "1.16.0"
 
 # External .ovr after all RGBNIR tiles exist: 5 levels around full-image view
 # (2 finer e.g. 16/32 + whole ~512px factor + 2 coarser).
@@ -311,6 +316,14 @@ STATUS_HELP: list[tuple[str, str]] = [
     (
         "agua",
         "O tile ficou de fora porque water_percent na articulacao esta ausente ou nao e menor que --max-water-percent. GeoTIFF que ja existir nao e apagado.",
+    ),
+    (
+        "agricultura",
+        "O tile ficou de fora porque agri_percent na articulacao esta ausente ou nao e menor que --max-agri-percent. GeoTIFF que ja existir nao e apagado.",
+    ),
+    (
+        "borda_sp",
+        "O tile ficou de fora porque sp_percent na articulacao esta ausente ou nao e maior que --min-sp-percent. GeoTIFF que ja existir nao e apagado.",
     ),
 ]
 
@@ -731,8 +744,8 @@ def scan_rasters(folder: Path) -> list[RasterHit]:
 _SP_LAYER_BY_EPSG = {31982: "epsg31982", 31983: "epsg31983"}
 
 
-def _water_percent_valor(value) -> float | None:
-    """Articulation water_percent as a float, or None when the cell is empty."""
+def _percent_valor(value) -> float | None:
+    """Articulation percentage as a float, or None when the cell is empty."""
     if value is None:
         return None
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -796,40 +809,41 @@ class AssignedEpsgIndex:
         return None
 
 
-class WaterPercentIndex:
-    """Attribute-only index of water_percent keyed by NOMENC ids.
+class PercentIndex:
+    """Attribute-only index of one percentage field keyed by NOMENC ids.
 
-    Loaded only when ``--max-water-percent`` is set. Skips geometry so the
-    filter stays cheap next to the old EPSG index.
+    Skips geometry so water/agriculture filters stay cheap next to the old
+    EPSG index. Repeated ids keep the highest percentage (conservative).
     """
 
-    def __init__(self, path: Path, layer: str = DEFAULT_ARTIC_LAYER):
+    def __init__(self, path: Path, field: str, layer: str = DEFAULT_ARTIC_LAYER):
         self.path = path
         self.layer = layer
-        self._water: dict[str, float | None] = {}
+        self.field = field
+        self._values: dict[str, float | None] = {}
         if not path.is_file():
-            raise FileNotFoundError(f"Articulacao para water_percent nao encontrada: {path}")
-        log(f"Lendo water_percent na articulacao (sem geometria): {path} | layer={layer}")
-        wanted = (*_AUTO_ID_COLUMNS, "water_percent")
+            raise FileNotFoundError(f"Articulacao para {field} nao encontrada: {path}")
+        log(f"Lendo {field} na articulacao (sem geometria): {path} | layer={layer}")
+        wanted = (*_AUTO_ID_COLUMNS, field)
         artic = self._read_attrs(path, layer, wanted)
-        water_col = next((col for col in artic.columns if str(col).casefold() == "water_percent"), None)
-        if water_col is None:
-            raise ValueError(f"A articulacao {path} nao tem a coluna 'water_percent'.")
+        percent_col = next((col for col in artic.columns if str(col).casefold() == field.casefold()), None)
+        if percent_col is None:
+            raise ValueError(f"A articulacao {path} nao tem a coluna '{field}'.")
         id_cols = [col for col in _AUTO_ID_COLUMNS if col in artic.columns]
         if not id_cols:
-            raise ValueError(f"A articulacao {path} nao tem colunas NOMENC_* para casar water_percent.")
-        waters = [_water_percent_valor(v) for v in artic[water_col].tolist()]
+            raise ValueError(f"A articulacao {path} nao tem colunas NOMENC_* para casar {field}.")
+        percentages = [_percent_valor(v) for v in artic[percent_col].tolist()]
         for col in id_cols:
-            for value, water in zip(artic[col].tolist(), waters):
+            for value, percent in zip(artic[col].tolist(), percentages):
                 if value is None or (isinstance(value, float) and value != value):
                     continue
                 text = str(value).strip()
                 if not text:
                     continue
-                self._remember(text.casefold(), water)
-        numeric = sum(v is not None for v in self._water.values())
+                self._remember(text.casefold(), percent)
+        numeric = sum(v is not None for v in self._values.values())
         log(
-            f"  water_percent indexado para {len(self._water)} id(s); "
+            f"  {field} indexado para {len(self._values)} id(s); "
             f"{numeric} com numero. Id repetido fica com o maior valor."
         )
 
@@ -856,14 +870,14 @@ class WaterPercentIndex:
                 return gpd.read_file(path, layer=layer)
 
     def _remember(self, key: str, value: float | None) -> None:
-        if key not in self._water:
-            self._water[key] = value
+        if key not in self._values:
+            self._values[key] = value
             return
-        previous = self._water[key]
+        previous = self._values[key]
         if value is None:
             return
         if previous is None or value > previous:
-            self._water[key] = value
+            self._values[key] = value
 
     def lookup(self, *names: str) -> tuple[bool, float | None]:
         """(found, percent). Prefer the bare tile_key before decorated filenames."""
@@ -875,15 +889,15 @@ class WaterPercentIndex:
             key = text.casefold()
             if key not in seen:
                 seen.add(key)
-                if key in self._water:
-                    return True, self._water[key]
+                if key in self._values:
+                    return True, self._values[key]
             for candidate in tile_id_candidates_from_saida(text, tile_key_from_filename(text)):
                 cand = candidate.casefold()
                 if cand in seen:
                     continue
                 seen.add(cand)
-                if cand in self._water:
-                    return True, self._water[cand]
+                if cand in self._values:
+                    return True, self._values[cand]
         return False, None
 
 
@@ -1288,7 +1302,13 @@ def _rows_for_outside_skipped(
     return rows
 
 
-def _water_block_reason(row: dict[str, str], index: WaterPercentIndex, max_water: float) -> str | None:
+def _percent_block_reason(
+    row: dict[str, str],
+    index: PercentIndex,
+    threshold: float,
+    *,
+    keep_above: bool = False,
+) -> str | None:
     """None means the pair stays in the fusion queue."""
     found, value = index.lookup(
         row.get("tile_key") or "",
@@ -1297,26 +1317,34 @@ def _water_block_reason(row: dict[str, str], index: WaterPercentIndex, max_water
         row.get("ir_nome") or "",
     )
     if not found or value is None:
-        return "water_percent ausente na articulacao (id nao encontrado ou sem valor)."
-    if value >= max_water:
-        return f"water_percent={_fmt_num(value)} >= {_fmt_num(max_water)}."
+        return f"{index.field} ausente na articulacao (id nao encontrado ou sem valor)."
+    if keep_above:
+        if value <= threshold:
+            return f"{index.field}={_fmt_num(value)} <= {_fmt_num(threshold)}."
+    elif value >= threshold:
+        return f"{index.field}={_fmt_num(value)} >= {_fmt_num(threshold)}."
     return None
 
 
-def _split_pairs_by_water(
+def _split_pairs_by_percent(
     pairs: list[dict[str, str]],
-    index: WaterPercentIndex,
-    max_water: float,
+    index: PercentIndex,
+    threshold: float,
+    status: str,
+    *,
+    keep_above: bool = False,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     kept: list[dict[str, str]] = []
     blocked: list[dict[str, str]] = []
     for row in pairs:
-        reason = _water_block_reason(row, index, max_water)
+        reason = _percent_block_reason(
+            row, index, threshold, keep_above=keep_above
+        )
         if reason is None:
             kept.append(row)
             continue
-        row["status"] = "agua"
-        row["tipo_registro"] = "agua"
+        row["status"] = status
+        row["tipo_registro"] = status
         row["detalhe"] = f"{reason} GeoTIFF que ja existir fica no disco."
         blocked.append(row)
     return kept, blocked
@@ -1729,6 +1757,12 @@ def compose_note(row: dict[str, str], out_dir: Path) -> str:
     if status == "agua":
         nome = row["rgb_nome"] or row["ir_nome"] or row["tile_key"]
         return f"Ignorado pela agua: '{nome}'. {row['detalhe']}".strip()
+    if status == "agricultura":
+        nome = row["rgb_nome"] or row["ir_nome"] or row["tile_key"]
+        return f"Ignorado pela agricultura: '{nome}'. {row['detalhe']}".strip()
+    if status == "borda_sp":
+        nome = row["rgb_nome"] or row["ir_nome"] or row["tile_key"]
+        return f"Ignorado pela porcentagem dentro de SP: '{nome}'. {row['detalhe']}".strip()
     return row["detalhe"]
 
 
@@ -2199,6 +2233,8 @@ _STATUS_ORDER = {
     "fora_de_sp": 9,
     "sem_localizacao": 10,
     "agua": 11,
+    "agricultura": 12,
+    "borda_sp": 13,
 }
 
 _PRESERVE_FROM_PREVIOUS = (
@@ -2402,6 +2438,16 @@ def summarize(rows: list[dict[str, str]], *, rgb_dir: Path, ir_dir: Path, out_di
             "agua",
             sum(1 for row in rows if row.get("status") == "agua"),
             "Pares fora da fusao porque water_percent esta ausente ou nao e menor que o limite. GeoTIFF antigo nao e apagado.",
+        ),
+        metric(
+            "agricultura",
+            sum(1 for row in rows if row.get("status") == "agricultura"),
+            "Pares fora da fusao porque agri_percent esta ausente ou nao e menor que o limite. GeoTIFF antigo nao e apagado.",
+        ),
+        metric(
+            "borda_sp",
+            sum(1 for row in rows if row.get("status") == "borda_sp"),
+            "Pares fora da fusao porque sp_percent esta ausente ou nao e maior que o limite. GeoTIFF antigo nao e apagado.",
         ),
         metric(
             "gravados_nesta_execucao",
@@ -3631,7 +3677,13 @@ def _float_ou_vazio(value: str):
     texto = str(value).strip()
     if texto == "":
         return None
-    return float(texto)
+    try:
+        number = float(texto.replace(",", "."))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("percentual deve ser um numero entre 0 e 100") from exc
+    if not math.isfinite(number) or number < 0 or number > 100:
+        raise argparse.ArgumentTypeError("percentual deve ficar entre 0 e 100")
+    return number
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -3685,6 +3737,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "So funde tiles com water_percent da articulacao menor que este valor. "
+            "Vazio ou omitido: ignora a coluna. Valor ausente nao entra na fusao."
+        ),
+    )
+    parser.add_argument(
+        "--min-sp-percent",
+        type=_float_ou_vazio,
+        default=None,
+        help=(
+            "So funde tiles com sp_percent da articulacao maior que este valor. "
+            "Vazio ou omitido: ignora a coluna. Valor ausente nao entra na fusao."
+        ),
+    )
+    parser.add_argument(
+        "--max-agri-percent",
+        type=_float_ou_vazio,
+        default=None,
+        help=(
+            "So funde tiles com agri_percent da articulacao menor que este valor. "
             "Vazio ou omitido: ignora a coluna. Valor ausente nao entra na fusao."
         ),
     )
@@ -3775,6 +3845,14 @@ def _print_banner(args: argparse.Namespace, run_id: str, gdal_threads: int) -> N
         log("Agua -> sem limite (water_percent ignorado).")
     else:
         log(f"Agua -> water_percent < {_fmt_num(args.max_water_percent)} na articulacao.")
+    if args.min_sp_percent is None:
+        log("Percentual SP -> sem limite (sp_percent ignorado).")
+    else:
+        log(f"Percentual SP -> sp_percent > {_fmt_num(args.min_sp_percent)} na articulacao.")
+    if args.max_agri_percent is None:
+        log("Agricultura -> sem limite (agri_percent ignorado).")
+    else:
+        log(f"Agricultura -> agri_percent < {_fmt_num(args.max_agri_percent)} na articulacao.")
     if FORCE_SP_VISTORIA or args.force_sp:
         log("Vistoria SP -> FORCADA. Todos os TIFF serao comparados de novo.")
     else:
@@ -3898,6 +3976,8 @@ def _print_scenario_audit(
     fora = sum(1 for row in rows if row.get("status") == "fora_de_sp")
     sem_loc = sum(1 for row in rows if row.get("status") == "sem_localizacao")
     agua = sum(1 for row in rows if row.get("status") == "agua")
+    agricultura = sum(1 for row in rows if row.get("status") == "agricultura")
+    borda_sp = sum(1 for row in rows if row.get("status") == "borda_sp")
     conflitos = sum(1 for row in rows if row.get("status") == "conflito_saida")
     duplicatas = sum(1 for row in rows if row.get("tipo_registro") == "duplicata_ignorada")
     cen5 = sum(1 for row in rows if row.get("cenario") == "5")
@@ -3932,6 +4012,8 @@ def _print_scenario_audit(
     log(f"    fora de Sao Paulo:                 {fora}")
     log(f"    sem localizacao (sem CRS/bounds):  {sem_loc}")
     log(f"    agua (water_percent):              {agua}")
+    log(f"    agricultura (agri_percent):        {agricultura}")
+    log(f"    borda SP (sp_percent):             {borda_sp}")
     log(f"    conflitos de nome de saida:        {conflitos}")
     log(f"    duplicatas ignoradas:              {duplicatas}")
     log(
@@ -3942,7 +4024,7 @@ def _print_scenario_audit(
     log(f"  Linhas totais no registro:           {len(rows)}")
     log(
         f"  Conferencia registro:                "
-        f"{len(pairs) + rgb_sem + ir_sem + anomalias + fora + sem_loc + agua + conflitos + duplicatas} "
+        f"{len(pairs) + rgb_sem + ir_sem + anomalias + fora + sem_loc + agua + agricultura + borda_sp + conflitos + duplicatas} "
         f"(pares + residual + filtros)"
     )
     log("-" * 78)
@@ -4001,6 +4083,8 @@ def _print_leftovers(rows: list[dict[str, str]]) -> None:
         "fora_de_sp": "Fora de Sao Paulo (INSIDE_SP: nao entram na fusao)",
         "sem_localizacao": "Sem CRS ou retangulo (ignorados)",
         "agua": "Agua acima do limite ou sem water_percent (nao fundidos)",
+        "agricultura": "Agricultura acima do limite ou sem agri_percent (nao fundidos)",
+        "borda_sp": "Percentual dentro de SP insuficiente ou sem sp_percent (nao fundidos)",
     }
     for kind, title in groups.items():
         items = [row for row in rows if row["tipo_registro"] == kind]
@@ -4333,13 +4417,39 @@ def main(argv: list[str] | None = None) -> int:
                 f"{type(exc).__name__}: {exc}. Tiles com CRS fora de 31982/31983 continuam sem_localizacao."
             )
 
-        water_index: WaterPercentIndex | None = None
+        water_index: PercentIndex | None = None
         if args.max_water_percent is not None:
             try:
-                water_index = WaterPercentIndex(Path(args.articulacao), args.articulacao_layer)
+                water_index = PercentIndex(
+                    Path(args.articulacao), "water_percent", args.articulacao_layer
+                )
             except Exception as exc:  # noqa: BLE001
                 log(
                     "ABORTADO: --max-water-percent precisa da coluna water_percent "
+                    f"na articulacao ({args.articulacao}): {type(exc).__name__}: {exc}"
+                )
+                return 2
+        sp_percent_index: PercentIndex | None = None
+        if args.min_sp_percent is not None:
+            try:
+                sp_percent_index = PercentIndex(
+                    Path(args.articulacao), "sp_percent", args.articulacao_layer
+                )
+            except Exception as exc:  # noqa: BLE001
+                log(
+                    "ABORTADO: --min-sp-percent precisa da coluna sp_percent "
+                    f"na articulacao ({args.articulacao}): {type(exc).__name__}: {exc}"
+                )
+                return 2
+        agri_index: PercentIndex | None = None
+        if args.max_agri_percent is not None:
+            try:
+                agri_index = PercentIndex(
+                    Path(args.articulacao), "agri_percent", args.articulacao_layer
+                )
+            except Exception as exc:  # noqa: BLE001
+                log(
+                    "ABORTADO: --max-agri-percent precisa da coluna agri_percent "
                     f"na articulacao ({args.articulacao}): {type(exc).__name__}: {exc}"
                 )
                 return 2
@@ -4421,13 +4531,37 @@ def main(argv: list[str] | None = None) -> int:
                 f"Pares fora de SP: {len(pairing_fora.pairs)} "
                 "(entram na fila so depois de todos os pares dentro de SP desta execucao)."
             )
+        borda_sp_rows: list[dict[str, str]] = []
+        if args.min_sp_percent is not None and sp_percent_index is not None:
+            kept_sp, blocked_sp = _split_pairs_by_percent(
+                pairing_sp.pairs,
+                sp_percent_index,
+                args.min_sp_percent,
+                "borda_sp",
+                keep_above=True,
+            )
+            kept_fora, blocked_fora = _split_pairs_by_percent(
+                pairing_fora.pairs,
+                sp_percent_index,
+                args.min_sp_percent,
+                "borda_sp",
+                keep_above=True,
+            )
+            pairing_sp.pairs = kept_sp
+            pairing_fora.pairs = kept_fora
+            borda_sp_rows = blocked_sp + blocked_fora
+            log(
+                f"Percentual SP: sp_percent > {_fmt_num(args.min_sp_percent)} -> "
+                f"{len(kept_sp) + len(kept_fora)} par(es) entram | "
+                f"{len(borda_sp_rows)} fora (abaixo, igual ou sem valor)."
+            )
         agua_rows: list[dict[str, str]] = []
         if args.max_water_percent is not None and water_index is not None:
-            kept_sp, blocked_sp = _split_pairs_by_water(
-                pairing_sp.pairs, water_index, args.max_water_percent
+            kept_sp, blocked_sp = _split_pairs_by_percent(
+                pairing_sp.pairs, water_index, args.max_water_percent, "agua"
             )
-            kept_fora, blocked_fora = _split_pairs_by_water(
-                pairing_fora.pairs, water_index, args.max_water_percent
+            kept_fora, blocked_fora = _split_pairs_by_percent(
+                pairing_fora.pairs, water_index, args.max_water_percent, "agua"
             )
             pairing_sp.pairs = kept_sp
             pairing_fora.pairs = kept_fora
@@ -4436,6 +4570,22 @@ def main(argv: list[str] | None = None) -> int:
                 f"Agua: water_percent < {_fmt_num(args.max_water_percent)} -> "
                 f"{len(kept_sp) + len(kept_fora)} par(es) entram | "
                 f"{len(agua_rows)} fora (acima, igual ou sem valor)."
+            )
+        agricultura_rows: list[dict[str, str]] = []
+        if args.max_agri_percent is not None and agri_index is not None:
+            kept_sp, blocked_sp = _split_pairs_by_percent(
+                pairing_sp.pairs, agri_index, args.max_agri_percent, "agricultura"
+            )
+            kept_fora, blocked_fora = _split_pairs_by_percent(
+                pairing_fora.pairs, agri_index, args.max_agri_percent, "agricultura"
+            )
+            pairing_sp.pairs = kept_sp
+            pairing_fora.pairs = kept_fora
+            agricultura_rows = blocked_sp + blocked_fora
+            log(
+                f"Agricultura: agri_percent < {_fmt_num(args.max_agri_percent)} -> "
+                f"{len(kept_sp) + len(kept_fora)} par(es) entram | "
+                f"{len(agricultura_rows)} fora (acima, igual ou sem valor)."
             )
         pairing_pairs = pairing_sp.pairs + pairing_fora.pairs
         previous = load_previous_registry(out_dir / REGISTRY_NAME)
@@ -4450,7 +4600,9 @@ def main(argv: list[str] | None = None) -> int:
             + rgb_outside
             + ir_outside
             + fora_rows
+            + borda_sp_rows
             + agua_rows
+            + agricultura_rows
         )
         for row in all_rows:
             if row["saida_nome"]:

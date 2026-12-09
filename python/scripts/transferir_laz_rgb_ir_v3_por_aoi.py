@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import urllib.parse
 import zipfile
 
 # =============================================================================
@@ -115,7 +116,7 @@ def sp_inside_valor(value) -> bool | None:
     return None
 
 
-def water_percent_valor(value) -> float | None:
+def percent_valor(value) -> float | None:
     if _ausente(value):
         return None
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -126,7 +127,16 @@ def water_percent_valor(value) -> float | None:
     return _numero(value)
 
 
-def classificar_grid(sp_val, water_val, sp_out: bool, max_water: float | None):
+def classificar_grid(
+    sp_val,
+    sp_percent_val,
+    water_val,
+    agri_val,
+    sp_out: bool,
+    min_sp_percent: float | None,
+    max_water: float | None,
+    max_agri: float | None,
+):
     motivos = []
     fail = False
     unknown = False
@@ -137,6 +147,16 @@ def classificar_grid(sp_val, water_val, sp_out: bool, max_water: float | None):
         elif sp_val is None:
             unknown = True
             motivos.append("sp_inside ausente")
+    if min_sp_percent is not None:
+        if sp_percent_val is None:
+            unknown = True
+            motivos.append("sp_percent ausente")
+        elif sp_percent_val <= min_sp_percent:
+            fail = True
+            motivos.append(
+                f"dentro de SP={_fmt_num(sp_percent_val)}% <= "
+                f"{_fmt_num(min_sp_percent)}%"
+            )
     if max_water is not None:
         if water_val is None:
             unknown = True
@@ -144,6 +164,13 @@ def classificar_grid(sp_val, water_val, sp_out: bool, max_water: float | None):
         elif water_val >= max_water:
             fail = True
             motivos.append(f"agua={_fmt_num(water_val)}% >= {_fmt_num(max_water)}%")
+    if max_agri is not None:
+        if agri_val is None:
+            unknown = True
+            motivos.append("agri_percent ausente")
+        elif agri_val >= max_agri:
+            fail = True
+            motivos.append(f"agricultura={_fmt_num(agri_val)}% >= {_fmt_num(max_agri)}%")
     if fail:
         return "fail", "; ".join(motivos)
     if unknown:
@@ -250,11 +277,23 @@ def buscar_no_indice(indice: dict[str, list[str]], tile_id: str, cascata: bool) 
 # =============================================================================
 # ETAPA 0 (RÁPIDA): Leitura do GPKG direto via SQLite (sem geometrias)
 # =============================================================================
-def selecionar_grids_sqlite(articulacao_path: str, artic_layer: str, sp_out: bool, max_water: float | None):
+def selecionar_grids_sqlite(
+    articulacao_path: str,
+    artic_layer: str,
+    sp_out: bool,
+    min_sp_percent: float | None,
+    max_water: float | None,
+    max_agri: float | None,
+):
     print("\n[ETAPA 0] Lendo GPKG direto via SQLite (modo ultra-rápido, sem geometrias)...", flush=True)
     t0 = time.time()
 
-    con = sqlite3.connect(articulacao_path)
+    gpkg_uri = (
+        "file:"
+        + urllib.parse.quote(os.path.abspath(articulacao_path).replace("\\", "/"))
+        + "?mode=ro"
+    )
+    con = sqlite3.connect(gpkg_uri, uri=True)
     try:
         cur = con.cursor()
         cur.execute(f'PRAGMA table_info("{artic_layer}")')
@@ -264,14 +303,23 @@ def selecionar_grids_sqlite(articulacao_path: str, artic_layer: str, sp_out: boo
 
         col_map = {c[1].casefold(): c[1] for c in cols_info}
         col_sp = col_map.get("sp_inside")
+        col_sp_percent = col_map.get("sp_percent")
         col_water = col_map.get("water_percent")
+        col_agri = col_map.get("agri_percent")
 
         if not sp_out and col_sp is None:
             raise SystemExit("[ABORTA] Coluna sp_inside não encontrada no GPKG.")
+        if min_sp_percent is not None and col_sp_percent is None:
+            raise SystemExit("[ABORTA] Coluna sp_percent não encontrada no GPKG.")
         if max_water is not None and col_water is None:
             raise SystemExit("[ABORTA] Coluna water_percent não encontrada no GPKG.")
+        if max_agri is not None and col_agri is None:
+            raise SystemExit("[ABORTA] Coluna agri_percent não encontrada no GPKG.")
 
-        desejadas = ["layer", "NOMENC_2K", "NOMENC_5K", "NOMENC_10K", "sp_inside", "water_percent"]
+        desejadas = [
+            "layer", "NOMENC_2K", "NOMENC_5K", "NOMENC_10K",
+            "sp_inside", "sp_percent", "water_percent", "agri_percent",
+        ]
         selecionadas = []
         chaves = []
         for nome in desejadas:
@@ -292,8 +340,13 @@ def selecionar_grids_sqlite(articulacao_path: str, artic_layer: str, sp_out: boo
             total_rows += 1
             d = dict(zip(chaves, row))
             sp_val = sp_inside_valor(d.get("sp_inside")) if col_sp else None
-            water_val = water_percent_valor(d.get("water_percent")) if col_water else None
-            status, motivo = classificar_grid(sp_val, water_val, sp_out, max_water)
+            sp_percent_val = percent_valor(d.get("sp_percent")) if col_sp_percent else None
+            water_val = percent_valor(d.get("water_percent")) if col_water else None
+            agri_val = percent_valor(d.get("agri_percent")) if col_agri else None
+            status, motivo = classificar_grid(
+                sp_val, sp_percent_val, water_val, agri_val, sp_out,
+                min_sp_percent, max_water, max_agri
+            )
 
             if status == "pass":
                 n_pass += 1
@@ -331,7 +384,16 @@ def selecionar_grids_sqlite(articulacao_path: str, artic_layer: str, sp_out: boo
 # =============================================================================
 # ETAPA 0 (FALLBACK): GeoPandas (usado apenas se houver AOI real ou cobertura)
 # =============================================================================
-def selecionar_grids_geopandas(articulacao_path, artic_layer, aoi_path, aoi_layer, sp_out, max_water):
+def selecionar_grids_geopandas(
+    articulacao_path,
+    artic_layer,
+    aoi_path,
+    aoi_layer,
+    sp_out,
+    min_sp_percent,
+    max_water,
+    max_agri,
+):
     import geopandas as gpd
 
     print("\n[ETAPA 0] Lendo GPKG via GeoPandas (AOI ou cobertura ativa)...", flush=True)
@@ -341,18 +403,34 @@ def selecionar_grids_geopandas(articulacao_path, artic_layer, aoi_path, aoi_laye
 
     col_map = {str(c).casefold(): c for c in artic.columns}
     col_sp = col_map.get("sp_inside")
+    col_sp_percent = col_map.get("sp_percent")
     col_water = col_map.get("water_percent")
+    col_agri = col_map.get("agri_percent")
     if not sp_out and col_sp is None:
         raise SystemExit("[ABORTA] Coluna sp_inside não encontrada no GPKG.")
+    if min_sp_percent is not None and col_sp_percent is None:
+        raise SystemExit("[ABORTA] Coluna sp_percent não encontrada no GPKG.")
     if max_water is not None and col_water is None:
         raise SystemExit("[ABORTA] Coluna water_percent não encontrada no GPKG.")
+    if max_agri is not None and col_agri is None:
+        raise SystemExit("[ABORTA] Coluna agri_percent não encontrada no GPKG.")
 
     sp_vals = artic[col_sp].map(sp_inside_valor).tolist() if col_sp else [None] * len(artic)
-    water_vals = artic[col_water].map(water_percent_valor).tolist() if col_water else [None] * len(artic)
+    sp_percent_vals = (
+        artic[col_sp_percent].map(percent_valor).tolist()
+        if col_sp_percent else [None] * len(artic)
+    )
+    water_vals = artic[col_water].map(percent_valor).tolist() if col_water else [None] * len(artic)
+    agri_vals = artic[col_agri].map(percent_valor).tolist() if col_agri else [None] * len(artic)
 
     statuses, motivos = [], []
-    for sp_v, w_v in zip(sp_vals, water_vals):
-        st, mot = classificar_grid(sp_v, w_v, sp_out, max_water)
+    for sp_v, sp_pct_v, w_v, a_v in zip(
+        sp_vals, sp_percent_vals, water_vals, agri_vals
+    ):
+        st, mot = classificar_grid(
+            sp_v, sp_pct_v, w_v, a_v, sp_out,
+            min_sp_percent, max_water, max_agri
+        )
         statuses.append(st)
         motivos.append(mot)
 
@@ -407,8 +485,13 @@ def limpar_laz_um_a_um(args, tile_status: dict) -> None:
     print("[ETAPA 1] VERIFICANDO 1 A 1 OS .LAZ JÁ GRAVADOS NO DESTINO")
     print("=" * 65, flush=True)
 
-    if args.sp_out and args.max_water_percent is None:
-        print("  SP_OUT=true e sem limite de água: nada a apagar.", flush=True)
+    if (
+        args.sp_out
+        and args.min_sp_percent is None
+        and args.max_water_percent is None
+        and args.max_agri_percent is None
+    ):
+        print("  SP_OUT=true e sem limites percentuais: nada a apagar.", flush=True)
         return
 
     dest_laz = os.path.abspath(os.path.join(args.dest, "laz"))
@@ -428,7 +511,9 @@ def limpar_laz_um_a_um(args, tile_status: dict) -> None:
     if log_file:
         log_file.write(
             f"\n# {time.strftime('%Y-%m-%d %H:%M:%S')} "
-            f"sp_out={args.sp_out} max_water={args.max_water_percent}\n"
+            f"sp_out={args.sp_out} min_sp={args.min_sp_percent} "
+            f"max_water={args.max_water_percent} "
+            f"max_agri={args.max_agri_percent}\n"
         )
 
     try:
@@ -516,12 +601,14 @@ def transferir(args) -> None:
 
     if aoi_path is None and not args.cobertura_out:
         tiles, sel, tile_status = selecionar_grids_sqlite(
-            args.articulacao, args.articulacao_layer, args.sp_out, args.max_water_percent
+            args.articulacao, args.articulacao_layer, args.sp_out,
+            args.min_sp_percent, args.max_water_percent, args.max_agri_percent
         )
     else:
         tiles, sel, tile_status = selecionar_grids_geopandas(
             args.articulacao, args.articulacao_layer, aoi_path, args.aoi_layer,
-            args.sp_out, args.max_water_percent
+            args.sp_out, args.min_sp_percent,
+            args.max_water_percent, args.max_agri_percent
         )
 
     if args.delete_laz_out_of_parameters:
@@ -692,14 +779,39 @@ def escrever_cobertura(sel, cobertura_flags, args) -> None:
 # =============================================================================
 def _float_ou_vazio(value: str):
     texto = str(value).strip()
-    return None if texto == "" else float(texto)
+    if texto == "":
+        return None
+    try:
+        number = float(texto.replace(",", "."))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("percentual deve ser um número entre 0 e 100") from exc
+    if not math.isfinite(number) or number < 0 or number > 100:
+        raise argparse.ArgumentTypeError("percentual deve ficar entre 0 e 100")
+    return number
 
 
 def parse_args():
     p = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--aoi", default=None)
     p.add_argument("--sp-out", action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument("--max-water-percent", type=_float_ou_vazio, default=None)
+    p.add_argument(
+        "--min-sp-percent",
+        type=_float_ou_vazio,
+        default=None,
+        help="Só transfere sp_percent > limite; ausente não entra. Omitido ignora.",
+    )
+    p.add_argument(
+        "--max-water-percent",
+        type=_float_ou_vazio,
+        default=None,
+        help="Só transfere water_percent < limite; ausente não entra. Omitido ignora.",
+    )
+    p.add_argument(
+        "--max-agri-percent",
+        type=_float_ou_vazio,
+        default=None,
+        help="Só transfere agri_percent < limite; ausente não entra. Omitido ignora.",
+    )
     p.add_argument("--delete-laz-out-of-parameters", action="store_true")
     p.add_argument("--aoi-layer", default=None)
     p.add_argument("--articulacao", default=DEFAULT_ARTICULACAO)
