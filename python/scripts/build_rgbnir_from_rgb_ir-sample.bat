@@ -27,6 +27,9 @@ REM >>> So grids com mais que esta porcentagem dentro de SP.
 REM >>> Ex.: 55 aceita sp_percent > 55; 55 exato fica de fora.
 set "MIN_SP_PERCENT=55"
 
+REM >>> true = log verboso (tmp.tif, bandas, PULA/FILA...). false = so tempo/espaco/progresso.
+set "DEBUG=false"
+
 set "PYTHONUNBUFFERED=1"
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONUTF8=1"
@@ -56,6 +59,7 @@ if "%MIN_SP_PERCENT%"=="" (
 ) else (
   echo  %% SP    : sp_percent ^> %MIN_SP_PERCENT%
 )
+echo  DEBUG   : %DEBUG%
 echo ============================================================
 echo.
 
@@ -75,15 +79,17 @@ if not defined PY (
 set "WATER_ARG="
 set "AGRI_ARG="
 set "SP_PERCENT_ARG="
+set "DEBUG_ARG=--no-debug"
 if not "%MAX_WATER_PERCENT%"=="" set WATER_ARG=--max-water-percent %MAX_WATER_PERCENT%
 if not "%MAX_AGRI_PERCENT%"=="" set AGRI_ARG=--max-agri-percent %MAX_AGRI_PERCENT%
 if not "%MIN_SP_PERCENT%"=="" set SP_PERCENT_ARG=--min-sp-percent %MIN_SP_PERCENT%
+if /I "%DEBUG%"=="true" set "DEBUG_ARG=--debug"
 
 echo Usando: %PY%
 echo Argumentos extras: %*
 echo.
 
-%PY% -u "%~dp0build_rgbnir_from_rgb_ir.py" %SP_PERCENT_ARG% %WATER_ARG% %AGRI_ARG% %*
+%PY% -u "%~dp0build_rgbnir_from_rgb_ir.py" %SP_PERCENT_ARG% %WATER_ARG% %AGRI_ARG% %DEBUG_ARG% %*
 set "RC=%ERRORLEVEL%"
 
 echo.

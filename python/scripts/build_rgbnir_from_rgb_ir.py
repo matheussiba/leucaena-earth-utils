@@ -90,6 +90,11 @@ full-image view (~512 px longest side): two finer steps (typically 16 and
 32), the whole-image factor, and two coarser steps (e.g. 16, 32, 64, 128,
 256). Existing ``.ovr`` files are skipped unless ``--force-ovr``. Use
 ``--no-ovr`` to skip this pass.
+
+Logging is quiet by default (``--no-debug``): tile progress bar, per-tile
+elapsed time, remaining ETA for the whole queue (days/hours/min), and disk
+budget. Set ``DEBUG=true`` in the ``.bat`` (or pass ``--debug``) to also print
+temp TIFF paths, band dumps, PULA/FILA lists, and leftover detail.
 """
 
 from __future__ import annotations
@@ -333,6 +338,20 @@ def log(message: str) -> None:
     """Console line with a local timestamp. Flushed so the .bat window stays live."""
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{stamp}] {message}", flush=True)
+
+
+# Quiet by default. When True: temp TIFF path, band dump, FILA/PULA lists, leftovers detail, etc.
+_DEBUG = False
+
+
+def set_debug(enabled: bool) -> None:
+    global _DEBUG
+    _DEBUG = bool(enabled)
+
+
+def log_debug(message: str) -> None:
+    if _DEBUG:
+        log(message)
 
 
 def utc_now() -> str:
@@ -730,7 +749,10 @@ def scan_rasters(folder: Path) -> list[RasterHit]:
                 )
             )
             if len(found) % 2000 == 0:
-                log(f"  ... {len(found)} rasters ate agora em {folder} ({fmt_duration(time.time() - started)})")
+                log_debug(
+                    f"  ... {len(found)} rasters ate agora em {folder} "
+                    f"({fmt_duration(time.time() - started)})"
+                )
     log(
         f"  {len(found)} raster(s) em {directories} pasta(s), "
         f"em {fmt_duration(time.time() - started)}."
@@ -1506,7 +1528,7 @@ def _cascade_one_tile(
                 "Este par nao foi gravado."
             )
             pairing.leftovers.append(row)
-            log(
+            log_debug(
                 f"  CONFLITO {tile_id}: {output_name} ja reservado por {claimed_output[key]}."
             )
             return
@@ -1515,7 +1537,7 @@ def _cascade_one_tile(
         used_rgb.add(tipo_rgb)
         used_ir.add(tipo_ir)
         if cenario in {3, 4}:
-            log(
+            log_debug(
                 f"  CENARIO {cenario} {tile_id}: "
                 f"RGB {rgb.filename} ({tipo_rgb}) + IR {ir.filename} ({tipo_ir}) -> {output_name}"
             )
@@ -2884,6 +2906,27 @@ def annotate_projetion_assigned(rows: list[dict[str, str]], sp_cache: dict[str, 
     return marked
 
 
+def disk_drive_label(path: Path) -> str:
+    """'G:' -> 'G' so prints read 'Espaco no disco G:' not 'G::'."""
+    return (path.drive or str(path)).rstrip(":\\/")
+
+
+def log_disk_budget(out_dir: Path, *, free_bytes: int, remaining_tiles: int, remaining_bytes: int) -> None:
+    """Same style as transfer: free disk vs TOTAL still needed for the remaining queue."""
+    label = disk_drive_label(out_dir)
+    log("#" * 78)
+    log(
+        f"Espaco no disco {label}: {fmt_size(free_bytes)} livre | "
+        f"TOTAL restante para {remaining_tiles} tile(s): {fmt_size(remaining_bytes)}"
+    )
+    if remaining_bytes > free_bytes > 0:
+        log(
+            f"AVISO: livre ({fmt_size(free_bytes)}) < TOTAL restante "
+            f"({fmt_size(remaining_bytes)}). Libere disco ou mova dados."
+        )
+    log("#" * 78)
+
+
 @dataclass
 class RunProgress:
     """Rolling % / ETA / disk estimates updated after each finished tile."""
@@ -2897,6 +2940,7 @@ class RunProgress:
     pending_bytes_est_start: int
     free_bytes_start: int
     total_disk_bytes: int
+    bytes_restantes: int = 0
     session_out_bytes: int = 0
     session_ok: int = 0
 
@@ -2904,6 +2948,11 @@ class RunProgress:
         size = max(0, int(saida_bytes))
         self.session_out_bytes += size
         self.session_ok += 1
+        # Shrink the remaining TOTAL like transfer does (queue total, not one file).
+        if size > 0:
+            self.bytes_restantes = max(0, self.bytes_restantes - size)
+        elif self.avg_saida_bytes > 0:
+            self.bytes_restantes = max(0, self.bytes_restantes - self.avg_saida_bytes)
         if self.session_ok >= 3:
             # Stabilize average with new outputs from this run.
             blended = int(
@@ -2913,9 +2962,22 @@ class RunProgress:
             if blended > 0:
                 self.avg_saida_bytes = blended
 
+    def current_free(self) -> int:
+        try:
+            return int(shutil.disk_usage(self.out_dir).free)
+        except OSError:
+            return self.free_bytes_start
+
+    def log_budget(self, *, remaining_tiles: int) -> None:
+        log_disk_budget(
+            self.out_dir,
+            free_bytes=self.current_free(),
+            remaining_tiles=max(0, remaining_tiles),
+            remaining_bytes=max(0, self.bytes_restantes),
+        )
+
     def log_snapshot(self, *, position: int, session_done: int, session_total: int, elapsed: float) -> None:
         remaining_session = max(session_total - session_done, 0)
-        remaining_overall = max(self.grand_total - position, 0)
 
         eta_count = None
         if session_done > 0 and remaining_session > 0:
@@ -2941,35 +3003,14 @@ class RunProgress:
         else:
             eta_txt = "calculando"
 
-        folder_now = self.folder_bytes_start + self.session_out_bytes
-        pending_left = max(remaining_overall, 0)
-        pending_bytes = (self.avg_saida_bytes * pending_left) if self.avg_saida_bytes > 0 else 0
-        projected_total = folder_now + pending_bytes
-        try:
-            free_now = shutil.disk_usage(self.out_dir).free
-        except OSError:
-            free_now = self.free_bytes_start
-
         log(
             f"Andamento {_fmt_progress_pair(session_done, session_total, position, self.grand_total)} | "
-            f"faltam nesta execucao {remaining_session} | ETA ~ {eta_txt} | "
-            f"decorrido {fmt_duration(elapsed)}"
+            f"faltam nesta execucao {remaining_session} | "
+            f"restante estimado (total) {eta_txt} | "
+            f"decorrido sessao {fmt_duration(elapsed)}"
         )
-        log(
-            f"Disco {self.out_dir.drive or self.out_dir}: "
-            f"pasta RGBNIR agora ~ {fmt_size(folder_now)} | "
-            f"total projetado ~ {fmt_size(projected_total)} | "
-            f"livre agora {fmt_size(free_now)}"
-        )
-        log(
-            f"Espaco no disco {self.out_dir.drive or self.out_dir}: {fmt_size(free_now)} livre | "
-            f"TOTAL restante para {pending_left} tile(s): {fmt_size(pending_bytes)}"
-        )
-        if pending_bytes > 0 and free_now < pending_bytes:
-            log(
-                f"AVISO: espaco livre ({fmt_size(free_now)}) < estimativa do que falta "
-                f"({fmt_size(pending_bytes)}). Libere disco ou mova dados."
-            )
+        # Same budget line as transfer: free disk vs TOTAL still needed for remaining tiles.
+        self.log_budget(remaining_tiles=remaining_session)
 
 
 def build_run_progress(
@@ -2979,7 +3020,7 @@ def build_run_progress(
     skipped: list[dict[str, str]],
     queue: list[dict[str, str]],
 ) -> RunProgress:
-    log("Medindo tamanho atual de G:\\RGBNIR para estimativa de disco/tempo...")
+    log("Medindo tamanho atual da pasta de saida para estimativa de disco...")
     folder_bytes = folder_size_bytes(out_dir)
     avg = average_saida_bytes(skipped)
     if avg <= 0 and skipped:
@@ -2990,26 +3031,17 @@ def build_run_progress(
         free_b, total_b = usage.free, usage.total
     except OSError:
         free_b, total_b = 0, 0
-    projected = folder_bytes + pending_bytes
-    drive = out_dir.drive or str(out_dir)
     log(
         f"  Pasta saida agora: {fmt_size(folder_bytes)} | "
-        f"ja prontos: {len(skipped)} | fila: {len(queue)}"
+        f"ja prontos: {len(skipped)} | fila: {len(queue)} | "
+        f"media/tile ~ {fmt_size(avg) if avg else 'n/d'}"
     )
-    log(
-        f"  Estimativa do que falta gravar: ~ {fmt_size(pending_bytes)} | "
-        f"total projetado na pasta: ~ {fmt_size(projected)} | "
-        f"livre no disco: {fmt_size(free_b)}"
+    log_disk_budget(
+        out_dir,
+        free_bytes=free_b,
+        remaining_tiles=len(queue),
+        remaining_bytes=pending_bytes,
     )
-    log(
-        f"Espaco no disco {drive}: {fmt_size(free_b)} livre | "
-        f"TOTAL restante para {len(queue)} tile(s): {fmt_size(pending_bytes)}"
-        f"{'  [AVISO: livre < necessario]' if pending_bytes > free_b > 0 else ''}"
-    )
-    if pending_bytes > 0 and free_b and free_b < pending_bytes:
-        log(
-            f"  AVISO: livre ({fmt_size(free_b)}) < falta estimar ({fmt_size(pending_bytes)})."
-        )
     return RunProgress(
         out_dir=out_dir,
         grand_total=len(pairs),
@@ -3020,6 +3052,7 @@ def build_run_progress(
         pending_bytes_est_start=pending_bytes,
         free_bytes_start=free_b,
         total_disk_bytes=total_b,
+        bytes_restantes=pending_bytes,
     )
 
 
@@ -3088,6 +3121,8 @@ def fuse_one(job: dict) -> dict:
             "duracao_segundos": "0",
         }
 
+    # Workers may not inherit parent _DEBUG; honor the flag on each job.
+    set_debug(bool(job.get("debug")))
     rgb_path = job["rgb_path"]
     ir_path = job["ir_path"]
     out_path = Path(job["out_path"])
@@ -3121,9 +3156,9 @@ def fuse_one(job: dict) -> dict:
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         _remove_quiet(tmp_path)
-        log(f"{prefix} RGB: {rgb_path} ({fmt_size(os.path.getsize(rgb_path))})")
-        log(f"{prefix} IR : {ir_path} ({fmt_size(os.path.getsize(ir_path))})")
-        log(f"{prefix} Saida temporaria: {tmp_path}")
+        log_debug(f"{prefix} RGB: {rgb_path} ({fmt_size(os.path.getsize(rgb_path))})")
+        log_debug(f"{prefix} IR : {ir_path} ({fmt_size(os.path.getsize(ir_path))})")
+        log_debug(f"{prefix} Saida temporaria: {tmp_path}")
 
         env_opts: dict = {
             "GDAL_NUM_THREADS": gdal_threads,
@@ -3157,38 +3192,38 @@ def fuse_one(job: dict) -> dict:
                 and _approx_equal_transform(rgb_src.transform, ir_src.transform)
             )
             if rgb_src.crs != ir_src.crs:
-                log(
+                log_debug(
                     f"{prefix} AVISO: CRS diferente (RGB={rgb_src.crs} IR={ir_src.crs}). "
                     "O IR sera reprojetado para o CRS e a grade do RGB."
                 )
             if not same_shape:
-                log(
+                log_debug(
                     f"{prefix} Tamanho diferente: RGB {rgb_src.width}x{rgb_src.height} px, "
                     f"IR {ir_src.width}x{ir_src.height} px. A saida usa o tamanho do RGB."
                 )
             if not _approx_equal_transform(rgb_src.transform, ir_src.transform):
-                log(
+                log_debug(
                     f"{prefix} Origem diferente. RGB={tuple(rgb_src.transform)[:6]} "
                     f"IR={tuple(ir_src.transform)[:6]}"
                 )
             out_nodata = rgb_src.nodata if rgb_src.nodata is not None else ir_src.nodata
             if rgb_src.nodata != ir_src.nodata:
-                log(
+                log_debug(
                     f"{prefix} AVISO: nodata diferente (RGB={rgb_src.nodata} IR={ir_src.nodata}). "
                     f"Buracos do NIR ficam com nodata={out_nodata}."
                 )
             if out_nodata is None:
-                log(
+                log_debug(
                     f"{prefix} AVISO: nem o RGB nem o IR declaram NoData. "
                     "Area sem cobertura de IR fica 0."
                 )
             needs_proj = assigned_epsg in (31982, 31983)
             plain_out = apply_output_suffixes(out_path.name, resampled=False, projetion_assigned=False)
             if same_grid:
-                log(f"{prefix} Grade do IR ja coincide com o RGB. NIR copiado sem reamostrar.")
+                log_debug(f"{prefix} Grade do IR ja coincide com o RGB. NIR copiado sem reamostrar.")
                 alignment_note = "Grade do IR ja coincidia com o RGB; NIR copiado sem reamostrar."
             else:
-                log(
+                log_debug(
                     f"{prefix} Alinhando IR na grade do RGB com nearest neighbor "
                     f"(rasterio.warp.reproject)."
                 )
@@ -3206,7 +3241,7 @@ def fuse_one(job: dict) -> dict:
             tmp_path = out_path.with_name(out_path.stem + TMP_SUFFIX)
             _remove_quiet(tmp_path)
             if needs_proj:
-                log(
+                log_debug(
                     f"{prefix} CRS de saida sera EPSG:{assigned_epsg} "
                     f"(atribuido pela articulacao; era RGB={rgb_src.crs})."
                 )
@@ -3214,13 +3249,16 @@ def fuse_one(job: dict) -> dict:
                     f"{alignment_note} CRS atribuido EPSG:{assigned_epsg} "
                     f"via articulacao{PROJETION_ASSIGNED_SUFFIX}."
                 ).strip()
-            log(f"{prefix} Arquivo final sera {out_path.name}.")
+            log_debug(f"{prefix} Arquivo final sera {out_path.name}.")
 
-            log(
+            log_debug(
                 f"{prefix} Referencia RGB: {rgb_src.width}x{rgb_src.height} px | "
                 f"dtype={rgb_dtype} | CRS={rgb_src.crs} | nodata={out_nodata}"
             )
-            log(f"{prefix} Bandas: RGB 1,2,3 inalteradas -> saida 1,2,3 | IR banda {nir_band} alinhada -> saida 4 (NIR).")
+            log_debug(
+                f"{prefix} Bandas: RGB 1,2,3 inalteradas -> saida 1,2,3 | "
+                f"IR banda {nir_band} alinhada -> saida 4 (NIR)."
+            )
 
             profile = rgb_src.profile.copy()
             for key in ("photometric", "alpha", "Photometric", "ALPHA"):
@@ -3257,7 +3295,10 @@ def fuse_one(job: dict) -> dict:
             if out_nodata is not None:
                 profile["nodata"] = out_nodata
 
-            log(f"{prefix} Escrevendo blocos de {block}x{block}, compressao {COMPRESS}, predictor {predictor}.")
+            log_debug(
+                f"{prefix} Escrevendo blocos de {block}x{block}, "
+                f"compressao {COMPRESS}, predictor {predictor}."
+            )
             block_started = time.time()
             with rasterio.open(tmp_path, "w", **profile) as dst:
                 dst.colorinterp = (
@@ -3266,11 +3307,11 @@ def fuse_one(job: dict) -> dict:
                     ColorInterp.blue,
                     ColorInterp.undefined,
                 )
-                log(f"{prefix} Interpretacao de cor: {[item.name for item in dst.colorinterp]}")
+                log_debug(f"{prefix} Interpretacao de cor: {[item.name for item in dst.colorinterp]}")
                 windows = [window for _, window in dst.block_windows(1)]
                 total = len(windows)
                 step = max(1, total // 20)
-                log(f"{prefix} Blocos a gravar: {total}")
+                log_debug(f"{prefix} Blocos a gravar: {total}")
                 last_milestone = -1
                 for index, window in enumerate(windows, 1):
                     rgb_block = rgb_src.read(indexes=[1, 2, 3], window=window)
@@ -3302,7 +3343,8 @@ def fuse_one(job: dict) -> dict:
                         log(
                             f"{prefix} >>> PROGRESSO TILE [{bar}] "
                             f"{pct:5.1f}%  ({index}/{total} blocos)  "
-                            f"decorrido {elapsed:.0f}s  ETA {eta:.0f}s <<<"
+                            f"decorrido {fmt_duration(elapsed)}  "
+                            f"restante tile {fmt_duration(eta)} <<<"
                         )
                 dst.descriptions = ("Red", "Green", "Blue", "NIR")
                 dst.update_tags(1, BAND_NAME="Red")
@@ -3346,7 +3388,7 @@ def fuse_one(job: dict) -> dict:
     except OSError as exc:
         return fail("os", str(exc))
     except Exception as exc:  # noqa: BLE001
-        log(f"{prefix} traceback:\n{traceback.format_exc()}")
+        log_debug(f"{prefix} traceback:\n{traceback.format_exc()}")
         return fail("erro", f"{type(exc).__name__}: {exc}")
 
 
@@ -3816,6 +3858,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Abre cada saida ja existente e confere se tem 4 bandas. Mais lento. Arquivo invalido vai para _invalid e e refeito.",
     )
     parser.add_argument(
+        "--debug",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Log verboso (TIFF temporario, bandas, PULA/FILA, leftovers detalhados). "
+            "Padrao: desligado. Use --debug no .bat (DEBUG=true) quando precisar."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="So escaneia, pareia e escreve os CSV. Nao grava GeoTIFF.",
@@ -3852,6 +3903,7 @@ def _print_banner(args: argparse.Namespace, run_id: str, gdal_threads: int) -> N
     log(f"RGB     -> {args.rgb}")
     log(f"IR      -> {args.ir}")
     log(f"Saida   -> {args.out}")
+    log(f"DEBUG   -> {'ligado (log verboso)' if args.debug else 'desligado (so tempo / espaco / progresso)'}")
     log(f"Limite SP -> {args.sp_bounds}")
     if args.inside_sp:
         log("INSIDE_SP -> ligado. So rasters dentro de Sao Paulo entram na fusao.")
@@ -4071,6 +4123,8 @@ def _print_pair_plan(pairs: list[dict[str, str]], queue: list[dict[str, str]], s
     n_unk = sum(1 for row in queue if row.get("_fila_alinhamento") == "desconhecido")
     if queue:
         log(f"  Na fila agora -> direto={n_dir} | desconhecido={n_unk} | resampled={n_res}")
+    if not _DEBUG:
+        return
     preview = skipped[:15]
     for row in preview:
         log(f"  PULA  {row['saida_nome']}  <=  RGB {row['rgb_nome']}  +  IR {row['ir_nome']}")
@@ -4107,6 +4161,8 @@ def _print_leftovers(rows: list[dict[str, str]]) -> None:
         if not items:
             continue
         log(f"{title}: {len(items)}")
+        if not _DEBUG:
+            continue
         for row in items[:15]:
             name = row["rgb_nome"] or row["ir_nome"] or row["tile_key"]
             log(f"  - {name} | {row['detalhe']}")
@@ -4132,6 +4188,7 @@ def _run_queue(
     progress: RunProgress | None = None,
     grade_cache: dict[str, dict[str, str]] | None = None,
     grade_cache_path: Path | None = None,
+    debug: bool = False,
 ) -> str:
     """Fuse the queue. Returns 'ok', 'falha' or 'interrompido'.
 
@@ -4159,14 +4216,17 @@ def _run_queue(
                     grade_dirty = True
             if progress is not None:
                 progress.note_success(_to_int_bytes(row.get("saida_bytes") or result.get("saida_bytes")))
-            if cobertura is not None:
-                if cobertura.add_from_registry_row(row, out_dir):
-                    log(f"Cobertura +1 -> {out_dir / COBERTURA_NAME} ({row.get('saida_nome')})")
         else:
             failed += 1
+            if progress is not None and progress.avg_saida_bytes > 0:
+                # Tile left the queue without writing; drop its estimate from TOTAL restante.
+                progress.bytes_restantes = max(
+                    0, progress.bytes_restantes - progress.avg_saida_bytes
+                )
         publish(all_rows, out_dir=out_dir, rgb_dir=rgb_dir, ir_dir=ir_dir, run_id=run_id)
         done = written + failed
         elapsed = time.time() - started
+        # Print disk budget BEFORE cobertura (cobertura can take seconds and bury the line).
         if progress is not None:
             progress.log_snapshot(
                 position=position,
@@ -4179,10 +4239,14 @@ def _run_queue(
             log(
                 f"Andamento {_fmt_progress_pair(done, total, position, grand_total)} | "
                 f"gravados {written} | falhas {failed} | "
-                f"faltam nesta execucao {total - done} | ETA {eta_txt} | "
-                f"decorrido {fmt_duration(elapsed)}"
+                f"faltam nesta execucao {total - done} | "
+                f"restante estimado (total) {eta_txt} | "
+                f"decorrido sessao {fmt_duration(elapsed)}"
             )
-        log(f"CSV atualizado: {out_dir / SUMMARY_NAME}")
+        log_debug(f"CSV atualizado: {out_dir / SUMMARY_NAME}")
+        if result["status"] == "ok" and cobertura is not None:
+            if cobertura.add_from_registry_row(row, out_dir):
+                log_debug(f"Cobertura +1 -> {out_dir / COBERTURA_NAME} ({row.get('saida_nome')})")
         if grade_dirty and grade_cache is not None and grade_cache_path is not None and done % 25 == 0:
             save_grade_vistoria(grade_cache_path, grade_cache)
             grade_dirty = False
@@ -4191,6 +4255,7 @@ def _run_queue(
         "nir_band": nir_band,
         "gdal_threads": str(gdal_threads),
         "cache_mb": cache_mb,
+        "debug": bool(debug),
     }
 
     if workers == 1:
@@ -4204,6 +4269,9 @@ def _run_queue(
             log("#" * 78)
             log(f"########## TILE {index}/{total} | {row['saida_nome']} ##########")
             log("#" * 78)
+            if progress is not None:
+                # Before the long fuse: how much TOTAL still needs for the whole remaining queue.
+                progress.log_budget(remaining_tiles=total - index + 1)
             log(f"{prefix} comecando. RGB={row['rgb_nome']} IR={row['ir_nome']} -> {row['saida_nome']}")
             job = {
                 **settings_base,
@@ -4328,6 +4396,7 @@ def _print_final(rows: list[dict[str, str]], out_dir: Path, started: float) -> N
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    set_debug(bool(args.debug))
     rgb_dir = Path(args.rgb)
     ir_dir = Path(args.ir)
     out_dir = Path(args.out)
@@ -4740,6 +4809,9 @@ def main(argv: list[str] | None = None) -> int:
             f"Primeiro tile: {_fmt_progress_pair(1, session_total, ready_now + 1, total_pairs)}. "
             f"{ready_now} ja estavam em disco e NAO serao refeitos."
         )
+        if progress is not None:
+            # Repeat the budget right before the first tile so it is not buried in the inventory.
+            progress.log_budget(remaining_tiles=session_total)
         outcome = _run_queue(
             queue,
             workers=workers,
@@ -4757,6 +4829,7 @@ def main(argv: list[str] | None = None) -> int:
             progress=progress,
             grade_cache=grade_cache,
             grade_cache_path=grade_path,
+            debug=bool(args.debug),
         )
         still_missing = sum(
             1
