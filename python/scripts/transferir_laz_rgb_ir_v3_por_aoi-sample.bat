@@ -30,7 +30,8 @@ set "PYTHONUTF8=1"
 reg add "HKCU\Console" /v QuickEdit /t REG_DWORD /d 0 /f >nul 2>&1
 
 REM >>> AOI. Vazio = todos os grids que passarem nos filtros abaixo.
-set "AOI="
+REM >>> Padrao: GPKG da articulacao no repo (caminho relativo ao .bat).
+set "AOI=%~dp0..\..\data\articulacao_igc_sp\articulacao-igc-merged-spatialindex-sirgas2000.gpkg"
 
 REM >>> Entrada. LIDAR le a pasta de .laz.
 set "SOURCE_LAZ=D:\laz"
@@ -43,8 +44,8 @@ set "DEST=G:\."
 REM >>> true = copia essa pasta para o destino. false = pula.
 REM >>> LIDAR grava em DEST\laz. RGB em DEST\rgb. IR em DEST\ir.
 set "LIDAR=true"
-set "RGB=true"
-set "IR=true"
+set "RGB=false"
+set "IR=false"
 
 REM >>> Cobertura. Vazio = nao grava.
 set "COBERTURA_OUT="
@@ -58,9 +59,8 @@ REM >>> Vazio (set "MAX_AGRI_PERCENT=") = ignora a coluna.
 set "MAX_AGRI_PERCENT=90"
 
 REM >>> So grids com mais que esta porcentagem dentro de SP.
-REM >>> Ex.: 60 aceita sp_percent > 60; 60 exato fica de fora.
-REM >>> Deixe vazio enquanto a coluna ainda nao existir no GPKG.
-set "MIN_SP_PERCENT="
+REM >>> Ex.: 70 aceita sp_percent > 70; 70 exato fica de fora.
+set "MIN_SP_PERCENT=70"
 
 REM >>> true = APAGA .laz ja em DEST\laz fora de
 REM >>> MIN_SP_PERCENT/MAX_WATER_PERCENT/MAX_AGRI_PERCENT. Nao usa a AOI.

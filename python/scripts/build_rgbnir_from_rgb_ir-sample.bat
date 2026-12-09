@@ -10,10 +10,9 @@ REM  Edite a copia (caminhos E:/F:/G: etc.).
 REM
 REM  sp_inside binario nao e usado; use MIN_SP_PERCENT.
 REM  MAX_WATER_PERCENT=40 -> so tiles com water_percent menor que 40.
-REM  Vazio (set "MAX_WATER_PERCENT=") = ignora a coluna.
 REM  MAX_AGRI_PERCENT=90 -> so tiles com agri_percent menor que 90.
-REM  Vazio (set "MAX_AGRI_PERCENT=") = ignora a coluna.
-REM  MIN_SP_PERCENT=60 -> so tiles com sp_percent maior que 60.
+REM  MIN_SP_PERCENT=70 -> so tiles com sp_percent maior que 70.
+REM  Vazio (set "MAX_WATER_PERCENT=") = ignora a coluna.
 REM =====================================================================
 
 REM >>> So grids com water_percent menor que este numero.
@@ -25,8 +24,8 @@ REM >>> Vazio (set "MAX_AGRI_PERCENT=") = ignora a coluna.
 set "MAX_AGRI_PERCENT=90"
 
 REM >>> So grids com mais que esta porcentagem dentro de SP.
-REM >>> Ex.: 60 aceita sp_percent > 60; 60 exato fica de fora.
-set "MIN_SP_PERCENT="
+REM >>> Ex.: 70 aceita sp_percent > 70; 70 exato fica de fora.
+set "MIN_SP_PERCENT=70"
 
 set "PYTHONUNBUFFERED=1"
 set "PYTHONIOENCODING=utf-8"

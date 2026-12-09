@@ -1,8 +1,9 @@
 """Audit or delete LAZ/RGBNIR products outside articulation parameters.
 
-Defaults target ``G:\\laz`` and ``G:\\RGBNIR``. The articulation GeoPackage is
-read directly with sqlite3 (no GeoPandas dependency). A product is selected
-for deletion when its tile is known and at least one enabled rule fails:
+Defaults target ``G:\\laz`` (on) and ``G:\\RGBNIR`` (off unless ``--rgbnir``).
+The articulation GeoPackage is read directly with sqlite3 (no GeoPandas
+dependency). A product is selected for deletion when its tile is known and at
+least one enabled rule fails:
 
 * ``sp_percent <= --min-sp-percent``;
 * ``water_percent >= --max-water-percent``;
@@ -355,6 +356,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--laz-dir", default=r"G:\laz")
     parser.add_argument("--rgbnir-dir", default=r"G:\RGBNIR")
+    parser.add_argument(
+        "--laz",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Scan/delete under --laz-dir (default on). Pass --no-laz to skip.",
+    )
+    parser.add_argument(
+        "--rgbnir",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Scan/delete under --rgbnir-dir (default off). Pass --rgbnir to enable.",
+    )
     parser.add_argument("--articulacao", default=str(DEFAULT_ARTICULATION))
     parser.add_argument("--articulacao-layer", default=DEFAULT_LAYER)
     parser.add_argument(
@@ -401,11 +414,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     laz_dir = Path(args.laz_dir)
     rgbnir_dir = Path(args.rgbnir_dir)
+    if not args.laz and not args.rgbnir:
+        log("ABORTED: enable at least one of --laz / --rgbnir.")
+        return 2
     mode = "APPLY" if args.apply else "DRY-RUN"
     log("=" * 72)
     log(f"Cleanup LAZ + RGBNIR | {mode}")
-    log(f"LAZ    : {laz_dir}")
-    log(f"RGBNIR : {rgbnir_dir}")
+    log(f"LAZ    : {laz_dir} ({'ON' if args.laz else 'OFF'})")
+    log(f"RGBNIR : {rgbnir_dir} ({'ON' if args.rgbnir else 'OFF'})")
     log(
         "Outside SP (sp_inside): ignored"
         if args.keep_outside_sp
@@ -444,23 +460,29 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    audit_path = (
-        Path(args.log)
-        if args.log
-        else common_log_parent(laz_dir, rgbnir_dir) / f"cleanup_laz_rgbnir_{stamp}.csv"
-    )
+    if args.log:
+        audit_path = Path(args.log)
+    elif args.laz and args.rgbnir:
+        audit_path = common_log_parent(laz_dir, rgbnir_dir) / f"cleanup_laz_rgbnir_{stamp}.csv"
+    elif args.laz:
+        audit_path = laz_dir.parent / f"cleanup_laz_rgbnir_{stamp}.csv"
+    else:
+        audit_path = rgbnir_dir.parent / f"cleanup_laz_rgbnir_{stamp}.csv"
     audit_path.parent.mkdir(parents=True, exist_ok=True)
     counts = {"kept": 0, "would_delete": 0, "deleted": 0, "unknown": 0, "error": 0}
     selected_bytes = 0
     deleted_bytes = 0
 
+    targets: list[tuple[str, Path, set[str]]] = []
+    if args.laz:
+        targets.append(("LAZ", laz_dir, {".laz"}))
+    if args.rgbnir:
+        targets.append(("RGBNIR", rgbnir_dir, {".tif", ".tiff"}))
+
     with audit_path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=AUDIT_COLUMNS, lineterminator="\n")
         writer.writeheader()
-        for kind, folder, extension in (
-            ("LAZ", laz_dir, {".laz"}),
-            ("RGBNIR", rgbnir_dir, {".tif", ".tiff"}),
-        ):
+        for kind, folder, extension in targets:
             log(f"Scanning {kind}: {folder}")
             for path in product_files(folder, extension):
                 try:
