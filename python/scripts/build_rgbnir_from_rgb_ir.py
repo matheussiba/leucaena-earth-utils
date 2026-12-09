@@ -2958,14 +2958,12 @@ class RunProgress:
         log(
             f"Disco {self.out_dir.drive or self.out_dir}: "
             f"pasta RGBNIR agora ~ {fmt_size(folder_now)} | "
-            f"media/tile ~ {fmt_size(self.avg_saida_bytes) if self.avg_saida_bytes else 'n/d'} | "
-            f"falta estimar ~ {fmt_size(pending_bytes)} ({pending_left} tiles) | "
             f"total projetado ~ {fmt_size(projected_total)} | "
             f"livre agora {fmt_size(free_now)}"
         )
         log(
             f"Espaco no disco {self.out_dir.drive or self.out_dir}: {fmt_size(free_now)} livre | "
-            f"espaco necessario: {fmt_size(pending_bytes)}"
+            f"TOTAL restante para {pending_left} tile(s): {fmt_size(pending_bytes)}"
         )
         if pending_bytes > 0 and free_now < pending_bytes:
             log(
@@ -2996,8 +2994,7 @@ def build_run_progress(
     drive = out_dir.drive or str(out_dir)
     log(
         f"  Pasta saida agora: {fmt_size(folder_bytes)} | "
-        f"ja prontos: {len(skipped)} | fila: {len(queue)} | "
-        f"media saida: {fmt_size(avg) if avg else 'n/d'}"
+        f"ja prontos: {len(skipped)} | fila: {len(queue)}"
     )
     log(
         f"  Estimativa do que falta gravar: ~ {fmt_size(pending_bytes)} | "
@@ -3006,8 +3003,7 @@ def build_run_progress(
     )
     log(
         f"Espaco no disco {drive}: {fmt_size(free_b)} livre | "
-        f"espaco necessario: {fmt_size(pending_bytes)} "
-        f"({len(queue)} tile(s) na fila)"
+        f"TOTAL restante para {len(queue)} tile(s): {fmt_size(pending_bytes)}"
         f"{'  [AVISO: livre < necessario]' if pending_bytes > free_b > 0 else ''}"
     )
     if pending_bytes > 0 and free_b and free_b < pending_bytes:

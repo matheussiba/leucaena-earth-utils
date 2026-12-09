@@ -690,7 +690,8 @@ def transferir(args) -> None:
     )
     print(
         f"Espaco no disco {disco_rotulo}: {formatar_tamanho(livre_inicio)} livre | "
-        f"espaco necessario: {formatar_tamanho(bytes_necessarios)}"
+        f"TOTAL restante para {total_a_copiar} arquivo(s): "
+        f"{formatar_tamanho(bytes_necessarios)}"
         f"{'  [AVISO: livre < necessario]' if bytes_necessarios > livre_inicio > 0 else ''}\n",
         flush=True,
     )
@@ -745,13 +746,14 @@ def transferir(args) -> None:
                     print(f"{progresso_str} [{t}] [DRY-RUN] COPIARIA: {arq}{eta_str}", flush=True)
                     print(
                         f"  Espaco no disco {disco_rotulo}: {formatar_tamanho(livre_agora)} livre | "
-                        f"espaco necessario: {formatar_tamanho(bytes_restantes)}",
+                        f"TOTAL restante para {max(0, total_a_copiar - feitos_copia)} arquivo(s): "
+                        f"{formatar_tamanho(bytes_restantes)}",
                         flush=True,
                     )
                 else:
                     try:
                         print(
-                            f"{progresso_str} [{t}] COPIANDO ({formatar_tamanho(tam)}): {arq}{eta_str}",
+                            f"{progresso_str} [{t}] COPIANDO: {arq}{eta_str}",
                             flush=True,
                         )
                         shutil.copy2(src_path, dst_path)
@@ -764,7 +766,8 @@ def transferir(args) -> None:
                         livre_agora = espaco_livre(args.dest)
                         print(
                             f"  Espaco no disco {disco_rotulo}: {formatar_tamanho(livre_agora)} livre | "
-                            f"espaco necessario: {formatar_tamanho(bytes_restantes)}",
+                            f"TOTAL restante para {max(0, total_a_copiar - feitos_copia)} arquivo(s): "
+                            f"{formatar_tamanho(bytes_restantes)}",
                             flush=True,
                         )
                     except Exception as exc:
@@ -802,8 +805,8 @@ def transferir(args) -> None:
             )
             print(
                 f"  Espaco no disco {disco_rotulo}: {formatar_tamanho(espaco_livre(args.dest))} livre | "
-                f"espaco necessario: {formatar_tamanho(bytes_restantes)} | "
-                f"ja copiado: {formatar_tamanho(bytes_copiados)}",
+                f"TOTAL restante para {max(0, total_a_copiar - feitos_copia)} arquivo(s): "
+                f"{formatar_tamanho(bytes_restantes)}",
                 flush=True,
             )
 
@@ -816,7 +819,8 @@ def transferir(args) -> None:
     print(f"  Bytes transferidos: {formatar_tamanho(bytes_copiados)}", flush=True)
     print(
         f"  Espaco no disco {disco_rotulo}: {formatar_tamanho(espaco_livre(args.dest))} livre | "
-        f"espaco necessario restante: {formatar_tamanho(bytes_restantes)}",
+        f"TOTAL restante para {max(0, total_a_copiar - feitos_copia)} arquivo(s): "
+        f"{formatar_tamanho(bytes_restantes)}",
         flush=True,
     )
 
