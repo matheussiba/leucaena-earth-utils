@@ -79,11 +79,10 @@ by its header bounds, not by its pixels. That result is stored in
 ``water_percent`` is lower than 40. A missing value, or an id that is not in
 the articulation, stays out of the fusion. Omit the flag to ignore the column.
 When the same id is shared by several cells, the highest ``water_percent``
-wins. ``--max-agri-percent 90`` applies the same strict rule to
-``agri_percent``: only values lower than 90 are fused. The sample ``.bat``
-sets water to 40 and agriculture to 90. ``--min-sp-percent 60`` keeps only
-tiles with more than 60 percent of their area inside Sao Paulo; exactly 60
-is excluded. Omit that flag while the ``sp_percent`` field is unavailable.
+wins. ``--max-agri-percent 80`` applies the same strict rule to
+``agri_percent``: only values lower than 80 are fused. The sample ``.bat``
+sets water to 40, agriculture to 80 and ``--min-sp-percent 55`` (keeps only
+``sp_percent > 55``). Omit percentage flags to ignore those columns.
 
 When every pair is already on disk (or the queue finishes with nothing left),
 the script builds external ``.tif.ovr`` pyramids with 5 levels around the
@@ -2964,6 +2963,10 @@ class RunProgress:
             f"total projetado ~ {fmt_size(projected_total)} | "
             f"livre agora {fmt_size(free_now)}"
         )
+        log(
+            f"Espaco no disco {self.out_dir.drive or self.out_dir}: {fmt_size(free_now)} livre | "
+            f"espaco necessario: {fmt_size(pending_bytes)}"
+        )
         if pending_bytes > 0 and free_now < pending_bytes:
             log(
                 f"AVISO: espaco livre ({fmt_size(free_now)}) < estimativa do que falta "
@@ -2990,6 +2993,7 @@ def build_run_progress(
     except OSError:
         free_b, total_b = 0, 0
     projected = folder_bytes + pending_bytes
+    drive = out_dir.drive or str(out_dir)
     log(
         f"  Pasta saida agora: {fmt_size(folder_bytes)} | "
         f"ja prontos: {len(skipped)} | fila: {len(queue)} | "
@@ -2999,6 +3003,12 @@ def build_run_progress(
         f"  Estimativa do que falta gravar: ~ {fmt_size(pending_bytes)} | "
         f"total projetado na pasta: ~ {fmt_size(projected)} | "
         f"livre no disco: {fmt_size(free_b)}"
+    )
+    log(
+        f"Espaco no disco {drive}: {fmt_size(free_b)} livre | "
+        f"espaco necessario: {fmt_size(pending_bytes)} "
+        f"({len(queue)} tile(s) na fila)"
+        f"{'  [AVISO: livre < necessario]' if pending_bytes > free_b > 0 else ''}"
     )
     if pending_bytes > 0 and free_b and free_b < pending_bytes:
         log(
@@ -3265,6 +3275,7 @@ def fuse_one(job: dict) -> dict:
                 total = len(windows)
                 step = max(1, total // 20)
                 log(f"{prefix} Blocos a gravar: {total}")
+                last_milestone = -1
                 for index, window in enumerate(windows, 1):
                     rgb_block = rgb_src.read(indexes=[1, 2, 3], window=window)
                     if same_grid:
@@ -3285,9 +3296,17 @@ def fuse_one(job: dict) -> dict:
                         elapsed = time.time() - block_started
                         rate = index / elapsed if elapsed > 0 else 0.0
                         eta = (total - index) / rate if rate > 0 else 0.0
+                        pct = index / total * 100.0
+                        milestone = int(pct // 5) * 5
+                        if milestone == last_milestone and index != total:
+                            continue
+                        last_milestone = milestone
+                        filled = max(0, min(20, int(round(pct / 5.0))))
+                        bar = "#" * filled + "-" * (20 - filled)
                         log(
-                            f"{prefix}   bloco {index}/{total} ({index / total * 100:5.1f}%) "
-                            f"decorrido {elapsed:.0f}s ETA {eta:.0f}s"
+                            f"{prefix} >>> PROGRESSO TILE [{bar}] "
+                            f"{pct:5.1f}%  ({index}/{total} blocos)  "
+                            f"decorrido {elapsed:.0f}s  ETA {eta:.0f}s <<<"
                         )
                 dst.descriptions = ("Red", "Green", "Blue", "NIR")
                 dst.update_tags(1, BAND_NAME="Red")
@@ -4186,7 +4205,9 @@ def _run_queue(
             row["status"] = "pendente"
             row["inicio_utc"] = utc_now()
             row["notas"] = ""
-            log("-" * 78)
+            log("#" * 78)
+            log(f"########## TILE {index}/{total} | {row['saida_nome']} ##########")
+            log("#" * 78)
             log(f"{prefix} comecando. RGB={row['rgb_nome']} IR={row['ir_nome']} -> {row['saida_nome']}")
             job = {
                 **settings_base,
@@ -4211,6 +4232,9 @@ def _run_queue(
                 log("Rode o .bat de novo para continuar do que falta.")
                 return "interrompido"
             remember(row, result, position)
+            log("*" * 78)
+            log(f"********** FIM TILE {index}/{total} | {row['saida_nome']} **********")
+            log("*" * 78)
         if grade_dirty and grade_cache is not None and grade_cache_path is not None:
             save_grade_vistoria(grade_cache_path, grade_cache)
         return "falha" if failed else "ok"

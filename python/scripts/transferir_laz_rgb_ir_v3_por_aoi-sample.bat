@@ -56,11 +56,11 @@ set "MAX_WATER_PERCENT=40"
 
 REM >>> So grids com agri_percent menor que este numero.
 REM >>> Vazio (set "MAX_AGRI_PERCENT=") = ignora a coluna.
-set "MAX_AGRI_PERCENT=90"
+set "MAX_AGRI_PERCENT=80"
 
 REM >>> So grids com mais que esta porcentagem dentro de SP.
-REM >>> Ex.: 70 aceita sp_percent > 70; 70 exato fica de fora.
-set "MIN_SP_PERCENT=70"
+REM >>> Ex.: 55 aceita sp_percent > 55; 55 exato fica de fora.
+set "MIN_SP_PERCENT=55"
 
 REM >>> true = APAGA .laz ja em DEST\laz fora de
 REM >>> MIN_SP_PERCENT/MAX_WATER_PERCENT/MAX_AGRI_PERCENT. Nao usa a AOI.

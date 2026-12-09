@@ -472,6 +472,8 @@ def main(argv: list[str] | None = None) -> int:
     counts = {"kept": 0, "would_delete": 0, "deleted": 0, "unknown": 0, "error": 0}
     selected_bytes = 0
     deleted_bytes = 0
+    selected_by_kind = {"LAZ": 0, "RGBNIR": 0}
+    freed_by_kind = {"LAZ": 0, "RGBNIR": 0}
 
     targets: list[tuple[str, Path, set[str]]] = []
     if args.laz:
@@ -513,10 +515,12 @@ def main(argv: list[str] | None = None) -> int:
                     counts[outcome] += 1
                 else:
                     selected_bytes += size
+                    selected_by_kind[kind] = selected_by_kind.get(kind, 0) + size
                     reason = decision.reason
                     if args.apply:
                         removed, errors = remove_with_sidecars(path)
                         deleted_bytes += removed
+                        freed_by_kind[kind] = freed_by_kind.get(kind, 0) + removed
                         if errors:
                             outcome = "error"
                             counts["error"] += 1
@@ -550,6 +554,17 @@ def main(argv: list[str] | None = None) -> int:
     log(f"Selected product bytes: {fmt_bytes(selected_bytes)}")
     if args.apply:
         log(f"Deleted bytes including known sidecars: {fmt_bytes(deleted_bytes)}")
+        log(
+            f"Espaco liberado LAZ: {fmt_bytes(freed_by_kind.get('LAZ', 0))} | "
+            f"RGBNIR: {fmt_bytes(freed_by_kind.get('RGBNIR', 0))} | "
+            f"TOTAL: {fmt_bytes(deleted_bytes)}"
+        )
+    else:
+        log(
+            f"Espaco que seria liberado LAZ: {fmt_bytes(selected_by_kind.get('LAZ', 0))} | "
+            f"RGBNIR: {fmt_bytes(selected_by_kind.get('RGBNIR', 0))} | "
+            f"TOTAL: {fmt_bytes(selected_bytes)}"
+        )
     log(f"Audit CSV: {audit_path}")
     return 1 if counts["error"] else 0
 

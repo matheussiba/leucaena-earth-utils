@@ -69,6 +69,18 @@ def formatar_tamanho(bytes_size: float) -> str:
     return f"{bytes_size:.2f} PB"
 
 
+def espaco_livre(path: str) -> int:
+    try:
+        return int(shutil.disk_usage(path).free)
+    except OSError:
+        return 0
+
+
+def rotulo_disco(path: str) -> str:
+    drive, _ = os.path.splitdrive(os.path.abspath(path))
+    return drive or path
+
+
 def _fmt_num(value: float) -> str:
     return f"{value:.4f}".rstrip("0").rstrip(".")
 
@@ -643,18 +655,27 @@ def transferir(args) -> None:
     faltantes = {t: 0 for t in tipos}
     cobertura_flags = {}
 
-    # Conta em memória pendentes vs. já existentes
+    # Conta em memória pendentes vs. já existentes + bytes a copiar
     total_a_copiar = 0
     ja_existentes_validos = 0
+    bytes_necessarios = 0
     for item in tiles:
         for t in tipos:
             for arq in buscar_no_indice(indices_origem[t], item["tile"], cascata=(t != "LAZ")):
                 if args.overwrite or (arq not in arq_dest[t]):
                     total_a_copiar += 1
+                    src_probe = os.path.join(sources[t], arq)
+                    try:
+                        bytes_necessarios += os.path.getsize(src_probe)
+                    except OSError:
+                        pass
                 else:
                     ja_existentes_validos += 1
 
     total_geral_arq = ja_existentes_validos + total_a_copiar
+    disco_rotulo = rotulo_disco(args.dest)
+    livre_inicio = espaco_livre(args.dest)
+    bytes_restantes = bytes_necessarios
 
     t_inicio_copia = time.time()
     bytes_copiados = 0
@@ -664,7 +685,13 @@ def transferir(args) -> None:
 
     print(
         f"\nIniciando cópia: {total_a_copiar} pendentes | "
-        f"Total geral: {ja_existentes_validos}/{total_geral_arq} já no destino...\n",
+        f"Total geral: {ja_existentes_validos}/{total_geral_arq} já no destino...",
+        flush=True,
+    )
+    print(
+        f"Espaco no disco {disco_rotulo}: {formatar_tamanho(livre_inicio)} livre | "
+        f"espaco necessario: {formatar_tamanho(bytes_necessarios)}"
+        f"{'  [AVISO: livre < necessario]' if bytes_necessarios > livre_inicio > 0 else ''}\n",
         flush=True,
     )
 
@@ -703,13 +730,26 @@ def transferir(args) -> None:
                 else:
                     eta_str = " | Restam: calculando..."
 
+                tam = 0
+                try:
+                    tam = os.path.getsize(src_path) if os.path.exists(src_path) else 0
+                except OSError:
+                    tam = 0
+
                 if args.dry_run:
                     copiados[t] += 1
                     feitos_copia += 1
+                    bytes_copiados += tam
+                    bytes_restantes = max(0, bytes_restantes - tam)
+                    livre_agora = espaco_livre(args.dest)
                     print(f"{progresso_str} [{t}] [DRY-RUN] COPIARIA: {arq}{eta_str}", flush=True)
+                    print(
+                        f"  Espaco no disco {disco_rotulo}: {formatar_tamanho(livre_agora)} livre | "
+                        f"espaco necessario: {formatar_tamanho(bytes_restantes)}",
+                        flush=True,
+                    )
                 else:
                     try:
-                        tam = os.path.getsize(src_path) if os.path.exists(src_path) else 0
                         print(
                             f"{progresso_str} [{t}] COPIANDO ({formatar_tamanho(tam)}): {arq}{eta_str}",
                             flush=True,
@@ -719,7 +759,14 @@ def transferir(args) -> None:
                         copiados[t] += 1
                         feitos_copia += 1
                         bytes_copiados += tam
+                        bytes_restantes = max(0, bytes_restantes - tam)
                         erros_seguidos = 0
+                        livre_agora = espaco_livre(args.dest)
+                        print(
+                            f"  Espaco no disco {disco_rotulo}: {formatar_tamanho(livre_agora)} livre | "
+                            f"espaco necessario: {formatar_tamanho(bytes_restantes)}",
+                            flush=True,
+                        )
                     except Exception as exc:
                         erros_seguidos += 1
                         print(
@@ -753,6 +800,29 @@ def transferir(args) -> None:
                 f"Total: {atual_geral}/{total_geral_arq} ({pct_geral:4.1f}%){eta_resumo}",
                 flush=True,
             )
+            print(
+                f"  Espaco no disco {disco_rotulo}: {formatar_tamanho(espaco_livre(args.dest))} livre | "
+                f"espaco necessario: {formatar_tamanho(bytes_restantes)} | "
+                f"ja copiado: {formatar_tamanho(bytes_copiados)}",
+                flush=True,
+            )
+
+    print("\n--- Resumo Etapa 2 (Transferencia) ---", flush=True)
+    for t in tipos:
+        print(
+            f"  {t}: copiados={copiados[t]} | pulados={pulados[t]} | faltantes={faltantes[t]}",
+            flush=True,
+        )
+    print(f"  Bytes transferidos: {formatar_tamanho(bytes_copiados)}", flush=True)
+    print(
+        f"  Espaco no disco {disco_rotulo}: {formatar_tamanho(espaco_livre(args.dest))} livre | "
+        f"espaco necessario restante: {formatar_tamanho(bytes_restantes)}",
+        flush=True,
+    )
+
+    if args.cobertura_out and sel is not None:
+        escrever_cobertura(sel, cobertura_flags, args)
+
 
 def escrever_cobertura(sel, cobertura_flags, args) -> None:
     print(f"\nGravando cobertura em {args.cobertura_out}...", flush=True)
