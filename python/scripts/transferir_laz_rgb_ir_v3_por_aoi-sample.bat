@@ -9,10 +9,9 @@ REM  Copie para: transferir_laz_rgb_ir_v3_por_aoi.bat  (local, fora do git)
 REM  Edite a copia. O .bat real esta no .gitignore; este sample fica no repo.
 REM
 REM  AOI vazio = sem recorte espacial.
-REM  Os filtros SP_OUT, MIN_SP_PERCENT, MAX_WATER_PERCENT e
-REM  MAX_AGRI_PERCENT continuam valendo.
+REM  sp_inside binario nao e usado; use MIN_SP_PERCENT.
+REM  Filtros: MIN_SP_PERCENT, MAX_WATER_PERCENT, MAX_AGRI_PERCENT.
 REM  Para copiar a articulacao inteira, sem filtros:
-REM    SP_OUT=true
 REM    MIN_SP_PERCENT=     (vazio)
 REM    MAX_WATER_PERCENT=   (vazio)
 REM    MAX_AGRI_PERCENT=    (vazio)
@@ -50,9 +49,6 @@ set "IR=true"
 REM >>> Cobertura. Vazio = nao grava.
 set "COBERTURA_OUT="
 
-REM >>> false = so sp_inside=true (dentro de SP). true = tambem fora de SP.
-set "SP_OUT=false"
-
 REM >>> So grids com water_percent menor que este numero.
 REM >>> Vazio (set "MAX_WATER_PERCENT=") = ignora a coluna e pega qualquer agua.
 set "MAX_WATER_PERCENT=40"
@@ -66,9 +62,8 @@ REM >>> Ex.: 60 aceita sp_percent > 60; 60 exato fica de fora.
 REM >>> Deixe vazio enquanto a coluna ainda nao existir no GPKG.
 set "MIN_SP_PERCENT="
 
-REM >>> true = APAGA .laz ja em DEST\laz que ficaram fora de SP_OUT e de
+REM >>> true = APAGA .laz ja em DEST\laz fora de
 REM >>> MIN_SP_PERCENT/MAX_WATER_PERCENT/MAX_AGRI_PERCENT. Nao usa a AOI.
-REM >>> Fora de SP, agua >= limite e agricultura >= limite saem.
 REM >>> Nome sem grid, ou campo ausente, nao e apagado.
 REM >>> false = nao apaga nada. Deixe false salvo no caso em que voce quer limpar.
 set "DELETE_LAZ_IN_OUTPUTDIR_OUT_PARAMETERS=false"
@@ -83,12 +78,7 @@ echo  IR      : %IR%    entrada %SOURCE_IR%    saida %DEST%\ir
 echo  Destino : %DEST%   ^(cria laz\ rgb\ ir\ so para os tipos true^)
 echo  Cobertura: %COBERTURA_OUT%
 if "%COBERTURA_OUT%"=="" echo            ^(vazio = nao grava^)
-echo  SP_OUT  : %SP_OUT%
-if /I "%SP_OUT%"=="true" (
-  echo            true = dentro e fora de SP
-) else (
-  echo            false = so sp_inside=true
-)
+echo  sp_inside: ignorado ^(use MIN_SP_PERCENT^)
 if "%MAX_WATER_PERCENT%"=="" (
   echo  Agua    : sem limite
 ) else (
@@ -190,7 +180,6 @@ set "DELETE_ARG="
 set "LIDAR_ARG="
 set "RGB_ARG="
 set "IR_ARG="
-set "SP_OUT_ARG=--no-sp-out"
 if "%COPY_LIDAR%"=="0" set "LIDAR_ARG=--no-laz"
 if "%COPY_RGB%"=="0" set "RGB_ARG=--no-rgb"
 if "%COPY_IR%"=="0" set "IR_ARG=--no-ir"
@@ -199,10 +188,6 @@ if not "%COBERTURA_OUT%"=="" set COBERTURA_ARG=--cobertura-out "%COBERTURA_OUT%"
 if not "%MAX_WATER_PERCENT%"=="" set WATER_ARG=--max-water-percent %MAX_WATER_PERCENT%
 if not "%MAX_AGRI_PERCENT%"=="" set AGRI_ARG=--max-agri-percent %MAX_AGRI_PERCENT%
 if not "%MIN_SP_PERCENT%"=="" set SP_PERCENT_ARG=--min-sp-percent %MIN_SP_PERCENT%
-if /I "%SP_OUT%"=="true" set "SP_OUT_ARG=--sp-out"
-if /I "%SP_OUT%"=="1" set "SP_OUT_ARG=--sp-out"
-if /I "%SP_OUT%"=="yes" set "SP_OUT_ARG=--sp-out"
-if /I "%SP_OUT%"=="sim" set "SP_OUT_ARG=--sp-out"
 if /I "%DELETE_LAZ_IN_OUTPUTDIR_OUT_PARAMETERS%"=="true" set "DELETE_ARG=--delete-laz-out-of-parameters"
 if /I "%DELETE_LAZ_IN_OUTPUTDIR_OUT_PARAMETERS%"=="1" set "DELETE_ARG=--delete-laz-out-of-parameters"
 if /I "%DELETE_LAZ_IN_OUTPUTDIR_OUT_PARAMETERS%"=="yes" set "DELETE_ARG=--delete-laz-out-of-parameters"
@@ -211,7 +196,7 @@ if /I "%DELETE_LAZ_IN_OUTPUTDIR_OUT_PARAMETERS%"=="sim" set "DELETE_ARG=--delete
 if defined DELETE_ARG (
   echo ************************************************************
   echo  ATENCAO: vai APAGAR .laz em %DEST%\laz
-  echo  que estiverem fora de SP_OUT, MIN_SP_PERCENT,
+  echo  que estiverem fora de MIN_SP_PERCENT,
   echo  MAX_WATER_PERCENT ou MAX_AGRI_PERCENT.
   echo  A AOI nao protege esses arquivos.
   echo ************************************************************
@@ -222,7 +207,7 @@ echo Usando: %PY%
 echo Argumentos extras: %*
 echo.
 
-%PY% -u "%~dp0transferir_laz_rgb_ir_v3_por_aoi.py" --source-laz "%SOURCE_LAZ%" --source-rgb "%SOURCE_RGB%" --source-ir "%SOURCE_IR%" --dest "%DEST%" %LIDAR_ARG% %RGB_ARG% %IR_ARG% %AOI_ARG% %COBERTURA_ARG% %SP_OUT_ARG% %SP_PERCENT_ARG% %WATER_ARG% %AGRI_ARG% %DELETE_ARG% %*
+%PY% -u "%~dp0transferir_laz_rgb_ir_v3_por_aoi.py" --source-laz "%SOURCE_LAZ%" --source-rgb "%SOURCE_RGB%" --source-ir "%SOURCE_IR%" --dest "%DEST%" %LIDAR_ARG% %RGB_ARG% %IR_ARG% %AOI_ARG% %COBERTURA_ARG% %SP_PERCENT_ARG% %WATER_ARG% %AGRI_ARG% %DELETE_ARG% %*
 set "RC=%ERRORLEVEL%"
 
 echo.

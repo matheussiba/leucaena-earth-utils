@@ -8,19 +8,13 @@ REM =====================================================================
 REM  Copie para: build_rgbnir_from_rgb_ir.bat  (local, fora do git)
 REM  Edite a copia (caminhos E:/F:/G: etc.).
 REM
-REM  INSIDE_SP=true  -> so rasters dentro de SP.
-REM  INSIDE_SP=false -> tambem funde fora de SP, depois dos de dentro.
-REM
+REM  sp_inside binario nao e usado; use MIN_SP_PERCENT.
 REM  MAX_WATER_PERCENT=40 -> so tiles com water_percent menor que 40.
 REM  Vazio (set "MAX_WATER_PERCENT=") = ignora a coluna.
 REM  MAX_AGRI_PERCENT=90 -> so tiles com agri_percent menor que 90.
 REM  Vazio (set "MAX_AGRI_PERCENT=") = ignora a coluna.
 REM  MIN_SP_PERCENT=60 -> so tiles com sp_percent maior que 60.
-REM  Deixe vazio enquanto a coluna sp_percent ainda nao existir no GPKG.
 REM =====================================================================
-
-REM >>> true = so dentro de SP. false = tambem fora de SP (depois).
-set "INSIDE_SP=true"
 
 REM >>> So grids com water_percent menor que este numero.
 REM >>> Vazio (set "MAX_WATER_PERCENT=") = ignora a coluna e pega qualquer agua.
@@ -47,18 +41,7 @@ echo  IR     F:\IR
 echo  Saida  G:\RGBNIR
 echo  Retoma sozinho: o que ja estiver em G:\RGBNIR e pulado.
 echo  Planilhas: rgbnir_summary.csv e rgbnir_registry.csv
-echo  INSIDE_SP: %INSIDE_SP%
-if /I "%INSIDE_SP%"=="false" (
-  echo            false = dentro e depois fora de SP
-) else if /I "%INSIDE_SP%"=="0" (
-  echo            false = dentro e depois fora de SP
-) else if /I "%INSIDE_SP%"=="no" (
-  echo            false = dentro e depois fora de SP
-) else if /I "%INSIDE_SP%"=="nao" (
-  echo            false = dentro e depois fora de SP
-) else (
-  echo            true = so dentro de SP
-)
+echo  sp_inside: ignorado ^(use MIN_SP_PERCENT^)
 if "%MAX_WATER_PERCENT%"=="" (
   echo  Agua    : sem limite
 ) else (
@@ -90,11 +73,6 @@ if not defined PY (
     exit /b 2
 )
 
-set "INSIDE_ARG=--inside-sp"
-if /I "%INSIDE_SP%"=="false" set "INSIDE_ARG=--no-inside-sp"
-if /I "%INSIDE_SP%"=="0" set "INSIDE_ARG=--no-inside-sp"
-if /I "%INSIDE_SP%"=="no" set "INSIDE_ARG=--no-inside-sp"
-if /I "%INSIDE_SP%"=="nao" set "INSIDE_ARG=--no-inside-sp"
 set "WATER_ARG="
 set "AGRI_ARG="
 set "SP_PERCENT_ARG="
@@ -106,7 +84,7 @@ echo Usando: %PY%
 echo Argumentos extras: %*
 echo.
 
-%PY% -u "%~dp0build_rgbnir_from_rgb_ir.py" %INSIDE_ARG% %SP_PERCENT_ARG% %WATER_ARG% %AGRI_ARG% %*
+%PY% -u "%~dp0build_rgbnir_from_rgb_ir.py" %SP_PERCENT_ARG% %WATER_ARG% %AGRI_ARG% %*
 set "RC=%ERRORLEVEL%"
 
 echo.

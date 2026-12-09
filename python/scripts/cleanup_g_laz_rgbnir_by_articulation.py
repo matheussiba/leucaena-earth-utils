@@ -4,13 +4,13 @@ Defaults target ``G:\\laz`` and ``G:\\RGBNIR``. The articulation GeoPackage is
 read directly with sqlite3 (no GeoPandas dependency). A product is selected
 for deletion when its tile is known and at least one enabled rule fails:
 
-* ``sp_inside`` is not true (unless ``--keep-outside-sp``);
 * ``sp_percent <= --min-sp-percent``;
 * ``water_percent >= --max-water-percent``;
 * ``agri_percent >= --max-agri-percent``.
 
-The comparisons mirror production's strict rules: percentages inside SP must
-be ``>`` the minimum, while water/agriculture must be ``<`` their maxima.
+Binary ``sp_inside`` is ignored by default (use ``--no-keep-outside-sp`` to
+re-enable it). Percentage rules: SP must be ``>`` the minimum; water/agriculture
+must be ``<`` their maxima.
 Missing attributes and filenames that cannot be matched are kept for safety.
 
 Safety: dry-run is the default. Nothing is deleted unless ``--apply`` is
@@ -377,8 +377,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--keep-outside-sp",
-        action="store_true",
-        help="Do not apply the sp_inside rule.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Ignore binary sp_inside (default). "
+            "Pass --no-keep-outside-sp to delete when sp_inside != 1."
+        ),
     )
     parser.add_argument(
         "--apply",
@@ -402,7 +406,11 @@ def main(argv: list[str] | None = None) -> int:
     log(f"Cleanup LAZ + RGBNIR | {mode}")
     log(f"LAZ    : {laz_dir}")
     log(f"RGBNIR : {rgbnir_dir}")
-    log(f"Outside SP: {'KEEP' if args.keep_outside_sp else 'DELETE when sp_inside != 1'}")
+    log(
+        "Outside SP (sp_inside): ignored"
+        if args.keep_outside_sp
+        else "Outside SP: DELETE when sp_inside != 1"
+    )
     log(
         "SP pct: ignored"
         if args.min_sp_percent is None

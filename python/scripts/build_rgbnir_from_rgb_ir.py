@@ -66,8 +66,8 @@ band 4 is copied and the filename stays as above. When the grids differ, band
 4 is warped with nearest neighbor (``rasterio.warp.reproject``) and the
 filename gains ``-resampled`` before the extension (``<ID>-resampled.tif``).
 
-By default only tiles that intersect Sao Paulo are fused (``--inside-sp``).
-Pass ``--no-inside-sp`` to also fuse outside tiles, after the inside ones.
+Binary ``sp_inside`` is off by default; use ``--min-sp-percent``.
+Pass ``--inside-sp`` only if you still want the old binary SP gate.
 The state polygons come from ``data/sp-bounds.gpkg``, already split into two
 layers: ``epsg31982`` and ``epsg31983``. A TIFF is compared with the layer of
 the same EPSG. The script does not reproject that polygon. Each TIFF is tested
@@ -3725,10 +3725,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--inside-sp",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help=(
-            "So funde rasters dentro de Sao Paulo. "
-            "--no-inside-sp tambem funde os de fora, depois dos de dentro."
+            "Se ligado, so funde rasters com sp_inside. "
+            "Padrao desligado: use --min-sp-percent. "
+            "--inside-sp restringe ao binario; --no-inside-sp ignora sp_inside."
         ),
     )
     parser.add_argument(

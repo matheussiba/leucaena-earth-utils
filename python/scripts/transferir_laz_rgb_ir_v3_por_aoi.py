@@ -793,7 +793,15 @@ def _float_ou_vazio(value: str):
 def parse_args():
     p = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--aoi", default=None)
-    p.add_argument("--sp-out", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument(
+        "--sp-out",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Ignore binary sp_inside (default). "
+            "Pass --no-sp-out to require sp_inside=true."
+        ),
+    )
     p.add_argument(
         "--min-sp-percent",
         type=_float_ou_vazio,
