@@ -645,7 +645,7 @@ def transferir(args) -> None:
         indices_origem[t] = indexar_arquivos_origem(sources[t], tile_ids, cascata=(t != "LAZ"))
         if os.path.isdir(dests[t]):
             with os.scandir(dests[t]) as it:
-                arq_dest[t] = {e.name for e in it}
+                arq_dest[t] = {e.name for e in it if not e.name.lower().endswith(".partial")}
         else:
             arq_dest[t] = set()
 
@@ -756,7 +756,18 @@ def transferir(args) -> None:
                             f"{progresso_str} [{t}] COPIANDO: {arq}{eta_str}",
                             flush=True,
                         )
-                        shutil.copy2(src_path, dst_path)
+                        # Depois (mesma velocidade, mas atômico com .partial):
+                        tmp_path = dst_path + ".partial"
+                        try:
+                            shutil.copy2(src_path, tmp_path)
+                            os.replace(tmp_path, dst_path)
+                        except BaseException:
+                            if os.path.exists(tmp_path):
+                                try:
+                                    os.remove(tmp_path)
+                                except OSError:
+                                    pass
+                            raise
                         arq_dest[t].add(arq)
                         copiados[t] += 1
                         feitos_copia += 1
