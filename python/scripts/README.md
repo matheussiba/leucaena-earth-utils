@@ -17,6 +17,7 @@ Standalone **CLI** Python (`python script.py`). PyQGIS scripts live in [`python/
 | `cleanup_g_laz_rgbnir_by_articulation.py` | Audit or delete products under `G:\laz` and/or `G:\RGBNIR` that fail enabled SP%/water/agriculture rules. `--laz` is on by default; `--rgbnir` is off (`--rgbnir` to enable). Binary `sp_inside` is ignored by default. `--min-sp-percent 55` selects `sp_percent <= 55` for deletion. It is always a dry-run unless `--apply` is passed; unknown filenames and missing attributes are kept. |
 | `stage_external_laz_tif.py` | Copy a quota of `.laz` / `.tif` tiles from an external disk into a local folder. `--max-files` and `--max-gb` are independent: set one, the other, or neither (neither copies every file that is still pending). Names already in the destination do not count toward the quota. Tiles with `lidar_proc=1` on [leucaena.earth](https://leucaena.earth) are skipped, using `ALS_MACHINE_TOKEN` and the registry CSV export (same host and `X-ALS-Token` header as the GeoTrees R client). Standard library only. Double-click `stage_external_laz_tif.bat` (copy it from the sample; the real `.bat` is gitignored). |
 | `sync_lidar_proc_from_api.py` | Mirror ALS registry `status_code` into `lidar_proc` on `data/articulacao_igc_sp/*.gpkg`. Needs `ALS_MACHINE_TOKEN`. |
+| `sync_lidar_proc_or.py` | Bidirectional OR sync: if GPKG `lidar_proc=1` or API `status_code=1`, set both to 1. Needs `ALS_MACHINE_TOKEN`. |
 
 ```powershell
 pip install -r ../../requirements.txt

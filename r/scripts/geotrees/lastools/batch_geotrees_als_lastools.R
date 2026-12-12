@@ -91,6 +91,8 @@ default_opt <- function() {
     # NAS: O:/ALS_IGC/<Fehidro|Lote04|Voo22>/<BLOCO>/<tile>
     nas_dir = "",
     nas_delete_local = FALSE,
+    # Maximo de robocopy simultaneos para o NAS (o resto espera na fila)
+    nas_parallel = 4L,
     # Apaga o .laz em LAZ_DIR quando o tile fecha com status 1
     delete_laz_on_ok = TRUE,
     # TRUE = SP + fora (sp_inside=TRUE primeiro, depois FALSE); FALSE = so SP
@@ -116,7 +118,7 @@ parse_cli <- function(argv) {
     "--n-cores", "--resolution", "--size-tile", "--size-buffer", "--limit",
     "--name-job", "--metadata", "--force-utm", "--path-lastools", "--max-hours",
     "--als-api-url", "--als-api-token", "--als-report-every", "--als-lease-seconds",
-    "--nas-dir", "--skip-holes"
+    "--nas-dir", "--nas-parallel", "--skip-holes"
   )
   i <- 1L
   while (i <= length(argv)) {
@@ -246,6 +248,7 @@ parse_cli <- function(argv) {
     if (a == "--als-report-every") opt$als_report_every <- as.integer(num_arg(val, a))
     if (a == "--als-lease-seconds") opt$als_lease_seconds <- as.integer(num_arg(val, a))
     if (a == "--nas-dir") opt$nas_dir <- val
+    if (a == "--nas-parallel") opt$nas_parallel <- as.integer(num_arg(val, a))
     if (a == "--skip-holes") {
       key <- tolower(trimws(as.character(val)))
       if (!nzchar(key) || key %in% c("na", "none", "off", "no", "nao", "n")) {
@@ -311,6 +314,10 @@ parse_cli <- function(argv) {
   }
   opt$nas_dir <- gsub("\\\\", "/", trimws(as.character(opt$nas_dir)))
   opt$nas_dir <- sub("/+$", "", opt$nas_dir)
+  if (is.null(opt$nas_parallel) || length(opt$nas_parallel) != 1L ||
+      is.na(opt$nas_parallel) || opt$nas_parallel < 1L) {
+    opt$nas_parallel <- 4L
+  }
   opt
 }
 
@@ -389,6 +396,7 @@ help_text <- function() {
     "  --nas-dir DIR          Copia produtos p/ NAS (ex. O:/ALS_IGC). Vazio = desliga.",
     "  --nas-delete-local     Apos copia OK no NAS, apaga pasta em OUT_DIR/processed (padrao off)",
     "  --no-nas-delete-local",
+    "  --nas-parallel N       Maximo de copias robocopy simultaneas p/ o NAS (padrao 4)",
     "  --delete-laz-on-ok     Apaga .laz em LAZ_DIR quando status 1 (padrao on;",
     "                        no inicio: catch-up local + API lidar_proc=1)",
     "  --out-sp / --no-out-sp Padrao --out-sp: SP + fora; fila faz sp_inside=TRUE",
@@ -2210,13 +2218,38 @@ nas_copy_tree <- function(src, dest) {
   isTRUE(ok) && nas_products_ok(dest)
 }
 
-append_nas_log <- function(path, row) {
-  dt <- data.table::as.data.table(row)
-  if (file.exists(path)) {
-    data.table::fwrite(dt, path, append = TRUE, col.names = FALSE)
-  } else {
-    data.table::fwrite(dt, path)
+# Append de 1 linha em CSV sem nunca derrubar o batch. Usa base R (write.table)
+# com retry: o fwrite(append=TRUE) falhava no Windows com
+# "Invalid argument: '<arquivo>'" (e matava o script com codigo 2).
+csv_append_row_safe <- function(path, row, tries = 4L) {
+  df <- as.data.frame(row, stringsAsFactors = FALSE)
+  for (k in seq_len(tries)) {
+    ok <- tryCatch({
+      dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+      novo <- !file.exists(path) || isTRUE(file.size(path) == 0)
+      utils::write.table(
+        df, file = path, append = !novo, sep = ",", row.names = FALSE,
+        col.names = novo, qmethod = "double", na = "", fileEncoding = "UTF-8"
+      )
+      TRUE
+    }, error = function(e) FALSE, warning = function(w) FALSE)
+    if (isTRUE(ok)) return(invisible(TRUE))
+    Sys.sleep(0.25 * k)
   }
+  say("AVISO: nao consegui gravar linha em ", path, " (ignorado; batch segue).")
+  invisible(FALSE)
+}
+
+append_nas_log <- function(path, row) csv_append_row_safe(path, row)
+
+# Confere se dest tem produto final E pelo menos tantos arquivos quanto src
+# (robocopy parcial/interrompido nao conta como copiado).
+nas_tree_complete <- function(src, dest) {
+  if (!nas_products_ok(dest)) return(FALSE)
+  if (!nzchar(src) || !dir.exists(src)) return(TRUE)
+  n_src <- length(list.files(src, recursive = TRUE, all.files = TRUE, no.. = TRUE))
+  n_dst <- length(list.files(dest, recursive = TRUE, all.files = TRUE, no.. = TRUE))
+  n_dst >= n_src
 }
 
 `%||%` <- function(a, b) if (is.null(a) || (length(a) == 1L && is.na(a))) b else a
@@ -2567,7 +2600,9 @@ nas_init <- function(opt) {
   env$enabled <- nzchar(opt$nas_dir)
   env$root <- opt$nas_dir
   env$delete_local <- isTRUE(opt$nas_delete_local)
-  env$jobs <- list()
+  env$jobs <- list()      # robocopy em andamento (com pid)
+  env$pending <- list()   # esperando vaga (limite de simultaneos)
+  env$max_parallel <- max(1L, as.integer(opt$nas_parallel %||% 4L))
   env$done <- FALSE
   # Copia em background via robocopy wait=FALSE (nao usa future::plan ï¿½
   # multisession global competia com o pipeline / lidR).
@@ -2604,21 +2639,16 @@ nas_finish_one <- function(res, paths, say_fn = say) {
   invisible(ok)
 }
 
-nas_queue_append <- function(path, row) {
-  dt <- data.table::as.data.table(row)
-  if (file.exists(path)) {
-    data.table::fwrite(dt, path, append = TRUE, col.names = FALSE)
-  } else {
-    data.table::fwrite(dt, path)
-  }
-}
+nas_queue_append <- function(path, row) csv_append_row_safe(path, row)
 
 nas_launch_robocopy <- function(src, dest) {
   src_w <- normalizePath(src, winslash = "\\", mustWork = TRUE)
   dest_w <- chartr("/", "\\", gsub("\\\\", "/", dest))
   dir.create(dest, recursive = TRUE, showWarnings = FALSE)
   # Start-Process retorna na hora; robocopy segue em background (mais confiavel
-  # que system2(wait=FALSE) em alguns R/Windows).
+  # que system2(wait=FALSE) em alguns R/Windows). -PassThru devolve o PID, usado
+  # para saber quando a copia TERMINOU de verdade (nao so quando o 1o arquivo
+  # final aparece no destino).
   arglist <- paste(
     sapply(
       c(src_w, dest_w, "/E", "/R:2", "/W:5", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"),
@@ -2627,42 +2657,58 @@ nas_launch_robocopy <- function(src, dest) {
     collapse = ","
   )
   ps <- paste0(
-    "Start-Process -FilePath robocopy -ArgumentList @(", arglist,
-    ") -WindowStyle Hidden"
+    "(Start-Process -FilePath robocopy -ArgumentList @(", arglist,
+    ") -WindowStyle Hidden -PassThru).Id"
   )
-  rc <- tryCatch(
-    base::system2(
+  out <- tryCatch(
+    suppressWarnings(base::system2(
       "powershell",
       c("-NoProfile", "-Command", ps),
-      stdout = FALSE,
-      stderr = FALSE,
+      stdout = TRUE,
+      stderr = TRUE,
       wait = TRUE
-    ),
-    error = function(e) 1L
+    )),
+    error = function(e) character()
   )
-  isTRUE(is.null(rc) || (!is.na(rc) && rc == 0L))
+  hit <- grep("^\\s*[0-9]+\\s*$", out, value = TRUE)
+  if (!length(hit)) return(NA_integer_)
+  suppressWarnings(as.integer(trimws(hit[[length(hit)]])))
 }
 
-nas_reap <- function(nas, paths, wait = FALSE, timeout_min = 120) {
-  if (!isTRUE(nas$enabled) || !length(nas$jobs)) return(invisible(NULL))
+# PIDs de robocopy.exe vivos agora (1 chamada PowerShell para todos os jobs).
+nas_robocopy_pids <- function() {
+  out <- tryCatch(
+    suppressWarnings(base::system2(
+      "powershell",
+      c(
+        "-NoProfile", "-Command",
+        "Get-Process -Name robocopy -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }"
+      ),
+      stdout = TRUE,
+      stderr = TRUE
+    )),
+    error = function(e) NULL
+  )
+  if (is.null(out)) return(NULL)
+  suppressWarnings(as.integer(trimws(grep("^\\s*[0-9]+\\s*$", out, value = TRUE))))
+}
+
+# Fecha jobs cujo robocopy terminou (pid sumiu) ou estourou o timeout.
+nas_collect_finished <- function(nas, paths, timeout_min = 120) {
+  if (!length(nas$jobs)) return(invisible(NULL))
+  alive <- nas_robocopy_pids()   # NULL = nao deu para consultar
   keep <- list()
   for (job in nas$jobs) {
-    ok_now <- nas_products_ok(job$dest)
     elapsed <- as.numeric(difftime(Sys.time(), job$t0, units = "mins"))
     if (is.na(elapsed)) elapsed <- 0
-    if (!ok_now && isTRUE(wait)) {
-      while (!nas_products_ok(job$dest) &&
-             as.numeric(difftime(Sys.time(), job$t0, units = "mins")) < timeout_min) {
-        Sys.sleep(2)
-      }
-      ok_now <- nas_products_ok(job$dest)
-      elapsed <- as.numeric(difftime(Sys.time(), job$t0, units = "mins"))
-    }
-    timed_out <- !ok_now && elapsed >= timeout_min
-    if (!ok_now && !timed_out) {
+    pid_ok <- !is.na(job$pid) && !is.null(alive)
+    running <- if (pid_ok) job$pid %in% alive else !nas_tree_complete(job$src, job$dest)
+    timed_out <- running && elapsed >= timeout_min
+    if (running && !timed_out) {
       keep[[length(keep) + 1L]] <- job
       next
     }
+    ok_now <- !running && nas_tree_complete(job$src, job$dest)
     nas_finish_one(
       list(
         ok = ok_now, tile_id = job$tile_id, src = job$src, dest = job$dest,
@@ -2678,6 +2724,49 @@ nas_reap <- function(nas, paths, wait = FALSE, timeout_min = 120) {
   invisible(NULL)
 }
 
+# Dispara robocopy dos pendentes enquanto houver vaga (max_parallel).
+nas_pump <- function(nas, paths) {
+  while (length(nas$pending) && length(nas$jobs) < nas$max_parallel) {
+    job <- nas$pending[[1L]]
+    nas$pending <- nas$pending[-1L]
+    if (!dir.exists(job$src)) next
+    pid <- tryCatch(nas_launch_robocopy(job$src, job$dest), error = function(e) {
+      say("AVISO NAS: falha ao iniciar robocopy: ", conditionMessage(e))
+      NA_integer_
+    })
+    if (is.na(pid)) {
+      say("NAS: fallback copia sincrona para ", job$tile_id)
+      ok <- tryCatch(nas_copy_tree(job$src, job$dest), error = function(e) FALSE)
+      nas_finish_one(
+        list(
+          ok = isTRUE(ok), tile_id = job$tile_id, src = job$src, dest = job$dest,
+          delete_local = job$delete_local,
+          erro = if (isTRUE(ok)) "" else "copia sincrona falhou"
+        ),
+        paths
+      )
+    } else {
+      say("NAS copiando (", length(nas$jobs) + 1L, "/", nas$max_parallel, "): ",
+          job$tile_id, " -> ", job$dest)
+      job$pid <- pid
+      job$t0 <- Sys.time()
+      nas$jobs[[length(nas$jobs) + 1L]] <- job
+    }
+  }
+  invisible(NULL)
+}
+
+nas_reap <- function(nas, paths, wait = FALSE, timeout_min = 120) {
+  if (!isTRUE(nas$enabled)) return(invisible(NULL))
+  repeat {
+    nas_collect_finished(nas, paths, timeout_min = timeout_min)
+    nas_pump(nas, paths)
+    if (!isTRUE(wait) || (!length(nas$jobs) && !length(nas$pending))) break
+    Sys.sleep(2)
+  }
+  invisible(NULL)
+}
+
 nas_enqueue <- function(nas, paths, src, layer_artic, bloco, tile_id) {
   if (!isTRUE(nas$enabled)) return(invisible(FALSE))
   if (!nzchar(src) || !dir.exists(src) || !nas_products_ok(src)) {
@@ -2689,7 +2778,11 @@ nas_enqueue <- function(nas, paths, src, layer_artic, bloco, tile_id) {
     say("AVISO NAS: layer desconhecido (", layer_artic, ") para ", tile_id, " ï¿½ nao copiado.")
     return(invisible(FALSE))
   }
-  if (nas_products_ok(dest)) {
+  tid_dup <- toupper(as.character(tile_id))
+  if (any(vapply(c(nas$jobs, nas$pending), function(j) identical(j$tile_id, tid_dup), logical(1)))) {
+    return(invisible(TRUE))
+  }
+  if (nas_tree_complete(src, dest)) {
     say("NAS ja tem produto: ", dest)
     if (isTRUE(nas$delete_local)) {
       unlink(src, recursive = TRUE, force = TRUE)
@@ -2701,7 +2794,6 @@ nas_enqueue <- function(nas, paths, src, layer_artic, bloco, tile_id) {
     say("AVISO NAS offline; fica para o proximo run: ", tile_id)
     return(invisible(FALSE))
   }
-  say("NAS copiando em paralelo: ", tile_id, " -> ", dest)
   delete_local <- isTRUE(nas$delete_local)
   src_n <- src
   dest_n <- dest
@@ -2717,23 +2809,15 @@ nas_enqueue <- function(nas, paths, src, layer_artic, bloco, tile_id) {
     enqueued_utc = utc_now(),
     erro = ""
   ))
-  launched <- FALSE
   if (.Platform$OS.type == "windows") {
-    launched <- isTRUE(tryCatch(
-      nas_launch_robocopy(src_n, dest_n),
-      error = function(e) {
-        say("AVISO NAS: falha ao iniciar robocopy: ", conditionMessage(e))
-        FALSE
-      }
-    ))
-  }
-  if (isTRUE(launched)) {
-    nas$jobs[[length(nas$jobs) + 1L]] <- list(
+    # Entra na fila; nas_pump dispara no maximo nas$max_parallel robocopy por vez.
+    nas$pending[[length(nas$pending) + 1L]] <- list(
       tile_id = tid, src = src_n, dest = dest_n,
-      delete_local = delete_local, t0 = Sys.time()
+      delete_local = delete_local, pid = NA_integer_, t0 = Sys.time()
     )
+    nas_pump(nas, paths)
   } else {
-    say("NAS: fallback copia sincrona para ", tid)
+    say("NAS: copia sincrona para ", tid)
     ok <- tryCatch(nas_copy_tree(src_n, dest_n), error = function(e) FALSE)
     nas_finish_one(
       list(
@@ -2749,19 +2833,26 @@ nas_enqueue <- function(nas, paths, src, layer_artic, bloco, tile_id) {
 
 nas_shutdown <- function(nas, paths, wait = FALSE) {
   if (!isTRUE(nas$enabled) || isTRUE(nas$done)) return(invisible(NULL))
-  n_job <- length(nas$jobs)
-  if (n_job && isTRUE(wait)) {
-    say("NAS: aguardando ", n_job, " copia(s) em andamento...")
-    nas_reap(nas, paths, wait = TRUE)
-  } else if (n_job) {
-    # Nao bloqueia o fim do batch: copias seguem em background; proximo run faz catch-up.
-    say(
-      "NAS: ", n_job, " copia(s) ainda em andamento (nao vou esperar).",
-      " Proximo run faz catch-up se faltar."
-    )
-    nas_reap(nas, paths, wait = FALSE)
-  }
   nas$done <- TRUE
+  # Problema de NAS/log nunca deve derrubar o batch (antes: exit code 2).
+  tryCatch({
+    n_job <- length(nas$jobs)
+    n_pend <- length(nas$pending)
+    if ((n_job || n_pend) && isTRUE(wait)) {
+      say("NAS: aguardando ", n_job, " copia(s) em andamento e ", n_pend, " na fila...")
+      nas_reap(nas, paths, wait = TRUE)
+    } else if (n_job || n_pend) {
+      # Nao bloqueia o fim do batch: robocopy em andamento segue em background;
+      # a fila que nao chegou a iniciar fica para o catch-up do proximo run.
+      nas_reap(nas, paths, wait = FALSE)
+      say(
+        "NAS: ", length(nas$jobs), " copia(s) em andamento (seguem em background) e ",
+        length(nas$pending), " na fila (nao iniciadas). Proximo run faz catch-up."
+      )
+    }
+  }, error = function(e) {
+    say("AVISO NAS shutdown: ", conditionMessage(e), " (ignorado).")
+  })
   invisible(NULL)
 }
 
@@ -2796,7 +2887,7 @@ nas_catchup <- function(nas, paths, registry, artic_dt = NULL) {
     }
     dest <- nas_dest_path(nas$root, layer, bloco, tid)
     if (!nzchar(dest)) next
-    if (nas_products_ok(dest)) next
+    if (nas_tree_complete(k, dest)) next
     nas_enqueue(nas, paths, k, layer, bloco, tid)
     n_q <- n_q + 1L
   }
@@ -3322,7 +3413,8 @@ main <- function() {
     on.exit(nas_shutdown(nas, paths, wait = FALSE), add = TRUE)
     if (isTRUE(nas$enabled)) nas_catchup(nas, paths, registry, idx)
     laz_catchup(opt, paths, registry, plan)
-    nas_shutdown(nas, paths, wait = FALSE)
+    # Sem tile novo: nada compete por CPU/disco, entao espera a fila do NAS esvaziar.
+    nas_shutdown(nas, paths, wait = TRUE)
     if (artic_ok && nrow(registry)) {
       rebuild_gpkg(paths$gpkg, registry, opt$articulacao, opt$articulacao_layer)
     }
@@ -3382,7 +3474,7 @@ main <- function() {
   n_fila <- nrow(fila)
   if (!n_fila) {
     say("Fila vazia apos catch-up LAZ/API. Encerrando.")
-    nas_shutdown(nas, paths, wait = FALSE)
+    nas_shutdown(nas, paths, wait = TRUE)
     if (artic_ok && nrow(registry)) {
       rebuild_gpkg(paths$gpkg, registry, opt$articulacao, opt$articulacao_layer)
     }
